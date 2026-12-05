@@ -33,7 +33,12 @@ async def list_conflicts(current_user: dict = Depends(get_current_user), conflic
         department_id = current_user.get("department_id")
         if not department_id:
             raise AuthorizationError("HOD admin account is missing a department assignment")
-        query = query.where(ConflictCase.ip_record_id.in_(_dept_record_ids(department_id)))
+        from app.api.hod import _hod_visible_record_ids
+
+        visible_ids = await _hod_visible_record_ids(db, str(current_user.get("id") or ""), str(department_id))
+        if not visible_ids:
+            return {"conflicts": [], "count": 0}
+        query = query.where(ConflictCase.ip_record_id.in_(sorted(visible_ids)))
     else:
         raise AuthorizationError("Not authorized to list conflict cases")
 

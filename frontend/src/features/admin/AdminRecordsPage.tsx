@@ -31,9 +31,16 @@ export function AdminRecordsPage() {
   const [selectedId, setSelectedId] = useState('');
   const [page, setPage] = useState(1);
   const [exporting, setExporting] = useState(false);
-  const [exportFormat, setExportFormat] = useState<'csv' | 'excel' | 'pdf' | 'docx' | 'txt'>('csv');
+  const [exportFormat, setExportFormat] = useState<'pdf' | 'excel'>('pdf');
   const [showFieldSelect, setShowFieldSelect] = useState(false);
-  const allExportFields = ['title', 'patent_number', 'design_number', 'application_number', 'grant_date', 'filing_date', 'applicant', 'patentee', 'faculty_name', 'faculty_id', 'department', 'designation', 'ip_type', 'verification_status', 'processing_status', 'workflow_state', 'created_at'];
+  const allExportColumns = [
+    { key: 's_no', label: 'S.No' },
+    { key: 'title', label: 'Patent Title' },
+    { key: 'patent_number', label: 'Patent Number' },
+    { key: 'grant_date', label: 'Grant Date' },
+    { key: 'authors', label: 'Authors Name & Department' },
+  ];
+  const allExportFields = allExportColumns.map(c => c.key);
   const [selectedFields, setSelectedFields] = useState<string[]>([...allExportFields]);
 
   const toggleField = (field: string) => {
@@ -54,9 +61,9 @@ export function AdminRecordsPage() {
       if (isArchived !== '') filters.is_archived = isArchived;
       if (dateFrom) filters.date_from = dateFrom;
       if (dateTo) filters.date_to = dateTo;
-      const job = await api.createExport(fmt as any, Object.keys(filters).length ? filters : undefined, selectedFields.length < allExportFields.length ? selectedFields : undefined);
-      const extMap: Record<string, string> = { csv: 'csv', excel: 'xlsx', pdf: 'pdf', docx: 'docx', txt: 'txt' };
-      await downloadFile(api.exportDownloadUrl(job.job_id), `ip-records-${job.job_id}.${extMap[fmt] ?? fmt}`);
+      const job = await api.createExport(fmt, Object.keys(filters).length ? filters : undefined, selectedFields.length < allExportFields.length ? selectedFields : undefined);
+      const extMap: Record<string, string> = { excel: 'xlsx', pdf: 'pdf' };
+      await downloadFile(api.exportDownloadUrl(job.job_id), `ip-records-${job.job_id}.${extMap[fmt] ?? 'pdf'}`);
       notify('success', `${fmt.toUpperCase()} export downloaded`);
     } catch (e) {
       notify('error', e instanceof Error ? e.message : 'Export failed');
@@ -118,12 +125,9 @@ export function AdminRecordsPage() {
         actions={
           <div className="btn-row" style={{ flexWrap: 'wrap', gap: 6 }}>
             <button className="btn btn-sm btn-ghost" onClick={() => setShowFieldSelect(v => !v)}>{showFieldSelect ? 'Hide Fields' : 'Select Fields'}</button>
-            <select className="toolbar-input" value={exportFormat} onChange={(e) => setExportFormat(e.target.value as any)} aria-label="Export format" style={{ width: 110 }}>
-              <option value="csv">CSV</option>
-              <option value="excel">Excel</option>
+            <select className="toolbar-input" value={exportFormat} onChange={(e) => setExportFormat(e.target.value as 'pdf' | 'excel')} aria-label="Export format" style={{ width: 120 }}>
               <option value="pdf">PDF</option>
-              <option value="docx">Word</option>
-              <option value="txt">Text</option>
+              <option value="excel">Excel (.xlsx)</option>
             </select>
             <button className="btn btn-sm btn-secondary" disabled={exporting} onClick={() => runExport()}>{exporting ? 'Exporting…' : `Export ${exportFormat.toUpperCase()}`}</button>
           </div>
@@ -161,10 +165,12 @@ export function AdminRecordsPage() {
             <option value="VERIFICATION_PENDING">Verification pending</option>
             <option value="VERIFICATION_REQUIRED">Verification required</option>
             <option value="NEEDS_REVIEW">Needs review</option>
-            <option value="FACULTY_APPROVAL_PENDING">Faculty approval pending</option>
+            <option value="FACULTY_ASSOCIATION_PENDING">Faculty association pending</option>
+            <option value="FACULTY_ASSOCIATION_COMPLETE">Faculty association complete</option>
             <option value="DUPLICATE_REVIEW">Duplicate review</option>
             <option value="DATA_CONFLICT">Data conflict</option>
             <option value="VERIFIED">Verified</option>
+            <option value="GRANTED">Granted</option>
             <option value="REJECTED">Rejected</option>
             <option value="FAILED">Failed</option>
           </select>
@@ -184,10 +190,10 @@ export function AdminRecordsPage() {
               <span className="muted" style={{ fontSize: 12, alignSelf: 'center' }}>{selectedFields.length} of {allExportFields.length} fields selected</span>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 12px' }}>
-              {allExportFields.map(f => (
-                <label key={f} style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 13, cursor: 'pointer' }}>
-                  <input type="checkbox" checked={selectedFields.includes(f)} onChange={() => toggleField(f)} />
-                  {f.replace(/_/g, ' ')}
+              {allExportColumns.map(col => (
+                <label key={col.key} style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 13, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={selectedFields.includes(col.key)} onChange={() => toggleField(col.key)} />
+                  {col.label}
                 </label>
               ))}
             </div>

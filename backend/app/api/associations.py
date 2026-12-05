@@ -14,7 +14,7 @@ from app.api.deps import get_current_user
 from app.core.database import get_async_session
 from app.core.exceptions import NotFoundError, PortalError
 from app.core.logging import log_audit
-from app.models.base import AssociationRequest, Department, IpContributor, IpRecord, User
+from app.models.base import AssociationRequest, Department, IpContributor, IpRecord, MasterIpRecord, User
 from app.services.notifications import (
     NotificationPriority,
     NotificationType,
@@ -215,6 +215,51 @@ async def _other_internal_reviewers(db: AsyncSession, record: IpRecord) -> list[
     return out
 
 
+async def _is_external_contributor_target(
+    db: AsyncSession, record: IpRecord, recipient: User
+) -> bool:
+    """True when recipient is recorded as external on this record (never receives internal requests)."""
+    from app.models.base import IpContributor as _IpContributor
+    from app.services.extraction import normalize_contributor_name
+
+    contribs = (
+        await db.execute(
+            select(_IpContributor).where(_IpContributor.ip_record_id == record.id)
+        )
+    ).scalars().all()
+    if not contribs:
+        return False
+
+    if any(c.user_id == recipient.id and not c.is_external for c in contribs):
+        return False
+
+    if any(c.user_id == recipient.id and bool(c.is_external) for c in contribs):
+        return True
+
+    rec_norm = normalize_contributor_name(recipient.full_name or "")
+    if rec_norm and rec_norm != "UNKNOWN":
+        rec_key = rec_norm.lower()
+        for c in contribs:
+            if not bool(c.is_external):
+                continue
+            c_norm = normalize_contributor_name(c.name or "")
+            if c_norm and c_norm.lower() == rec_key:
+                return True
+    return False
+
+
+async def _lock_association_scope(db: AsyncSession, record: IpRecord) -> None:
+    """Serialize concurrent association writers on the same master or record."""
+    if record.master_ip_id:
+        await db.execute(
+            select(MasterIpRecord.id).where(MasterIpRecord.id == record.master_ip_id).with_for_update()
+        )
+    else:
+        await db.execute(
+            select(IpRecord.id).where(IpRecord.id == record.id).with_for_update()
+        )
+
+
 async def _dispatch_faculty_review_requests(
     db: AsyncSession, record: IpRecord, requester_id: str
 ) -> dict:
@@ -225,6 +270,7 @@ async def _dispatch_faculty_review_requests(
     created recipient is notified. Returns {"created": [...newly created...],
     "covered": [...all reviewers with a live request...]}.
     """
+    await _lock_association_scope(db, record)
     reviewers = await _other_internal_reviewers(db, record)
     created: list[str] = []
     covered: list[str] = []
@@ -547,6 +593,18 @@ async def send_association_request(request: Request, recipient_faculty_id: str, 
     # HODs are read-only (no HOD approval requests, no HOD accept/reject).
     if record is None:
         raise NotFoundError("IP record", record_id)
+    if (record.workflow_state or "") == "GRANTED":
+        raise PortalError(
+            message="Granted records are final and cannot accept new association requests",
+            error_code="RECORD_TERMINAL",
+            status_code=409,
+        )
+    if current_user.get("role") == "hod_admin":
+        raise PortalError(
+            message="HOD accounts are strictly read-only",
+            error_code="AUTHORIZATION_ERROR",
+            status_code=403,
+        )
     if requester_id != record.uploader_id and current_user.get("role") != "super_admin":
         raise PortalError(
             message="Only the uploader may send association requests",
@@ -559,42 +617,31 @@ async def send_association_request(request: Request, recipient_faculty_id: str, 
             error_code="VALIDATION_ERROR",
             status_code=422,
         )
+    if record.uploader_id and recipient.id == record.uploader_id:
+        raise PortalError(
+            message="Self-association is not allowed",
+            error_code="VALIDATION_ERROR",
+            status_code=400,
+        )
+    if await _is_external_contributor_target(db, record, recipient):
+        raise PortalError(
+            message="External contributors cannot receive internal faculty association requests",
+            error_code="EXTERNAL_CONTRIBUTOR_FORBIDDEN",
+            status_code=422,
+        )
+
+    # Serialize concurrent association requests targeting the same master/record so
+    # cross-record duplicate requests race cleanly into deterministic 409 conflict.
+    await _lock_association_scope(db, record)
 
     resolved_record_id = record.id if record else record_id
-    # Staged workflow: faculty-stage requests stay blocked while the HOD
-    # association for the record is still pending. Requests addressed to an
-    # HOD are HOD-stage and are never blocked by this rule.
-    if recipient.role != "hod_admin":
-        pending_hod = await _live_hod_request(
-            db, resolved_record_id, record.master_ip_id if record else None
-        )
-        if pending_hod is not None:
-            raise PortalError(
-                message="HOD association acceptance is required before faculty association requests",
-                error_code="HOD_ASSOCIATION_PENDING",
-                status_code=409,
-            )
-    duplicate = (
-        await db.execute(
-            select(AssociationRequest).where(
-                AssociationRequest.ip_record_id == resolved_record_id,
-                or_(
-                    AssociationRequest.requesting_faculty_id == requester_id,
-                    AssociationRequest.requester_id == requester_id,
-                ),
-                or_(
-                    AssociationRequest.target_faculty_id == recipient.id,
-                    AssociationRequest.recipient_id == recipient.id,
-                ),
-                AssociationRequest.status.in_(
-                    ["PENDING", "CLARIFICATION_REQUESTED", "ADMIN_REVIEW", "ACCEPTED", "APPROVED"]
-                ),
-            )
-        )
-    ).scalar_one_or_none()
-    if duplicate:
+    if await _has_live_pair_request(db, record, requester_id, recipient.id) or (
+        await _live_reviewer_request(db, record, recipient.id) is not None
+    ):
+        existing_req = await _live_reviewer_request(db, record, recipient.id)
+        existing_status = existing_req.status if existing_req is not None else "PENDING"
         raise PortalError(
-            message=f"Association request already {duplicate.status} for this record and faculty",
+            message=f"Association request already {existing_status} for this record and faculty",
             error_code="VALIDATION_ERROR",
             status_code=409,
         )
@@ -677,6 +724,18 @@ async def send_all_association_requests(request: Request, current_user: dict = D
     record = await _resolve_associated_record(db, record_id)
     if record is None:
         raise NotFoundError("IP record", record_id)
+    if (record.workflow_state or "") == "GRANTED":
+        raise PortalError(
+            message="Granted records are final and cannot accept new association requests",
+            error_code="RECORD_TERMINAL",
+            status_code=409,
+        )
+    if current_user.get("role") == "hod_admin":
+        raise PortalError(
+            message="HOD accounts are strictly read-only",
+            error_code="AUTHORIZATION_ERROR",
+            status_code=403,
+        )
     if requester_id != record.uploader_id and current_user.get("role") != "super_admin":
         raise PortalError(message="Only the uploader may send association requests", error_code="AUTHORIZATION_ERROR", status_code=403)
     # Legacy in-flight records in the old association-pending family normalize
@@ -691,6 +750,7 @@ async def send_all_association_requests(request: Request, current_user: dict = D
             status_code=409,
             details={"workflow_state": record.workflow_state},
         )
+    await _lock_association_scope(db, record)
     reviewers = await _other_internal_reviewers(db, record)
     if (record.workflow_state or "") != "FACULTY_ASSOCIATION_PENDING":
         # Normalize legacy in-flight states into the simplified flow.

@@ -90,6 +90,8 @@ async def list_verification_sources(current_user: dict[str, Any] = Depends(get_c
 
 @router.post("/verify", status_code=status.HTTP_200_OK)
 async def verify_ip_record(request: Request, current_user: dict[str, Any] = Depends(get_current_user), ip_type: str = Query(...), identifier: str = Query(...), title: str | None = Query(None), applicant: str | None = Query(None), inventor: str | None = Query(None), filing_date: str | None = Query(None), country: str | None = Query(None), source: str | None = Query(None), db: AsyncSession = Depends(get_async_session)) -> dict[str, Any]:
+    if current_user.get("role") == "hod_admin":
+        raise AuthorizationError("HOD accounts are strictly read-only")
     result = await verify_patent_or_design(ip_type=ip_type, identifier=identifier, title=title, applicant=applicant, inventor=inventor, filing_date=filing_date, country=country, source=source)
     log_audit(actor=current_user.get("id"), action="VERIFICATION_ATTEMPT", target_type="ip_record", target_id=identifier, status="completed" if result.success else "failed", extra={"source": result.source, "status": result.status, "confidence": result.confidence})
     return {"identifier": identifier, "ip_type": ip_type, "status": result.status, "source": result.source, "confidence": result.confidence, "matched_data": result.matched_data, "raw_response": result.raw_response, "error": result.error, "verification_time_ms": result.verification_time_ms}
@@ -97,6 +99,15 @@ async def verify_ip_record(request: Request, current_user: dict[str, Any] = Depe
 
 @router.post("/initiate/{record_id}", status_code=status.HTTP_200_OK)
 async def initiate_verification(request: Request, record_id: str, current_user: dict[str, Any] = Depends(get_current_user), source: str | None = Query(None), db: AsyncSession = Depends(get_async_session)) -> dict[str, Any]:
+    if current_user.get("role") == "hod_admin":
+        raise AuthorizationError("HOD accounts are strictly read-only")
+    record = (await db.execute(select(IpRecord).where(IpRecord.id == record_id))).scalar_one_or_none()
+    if record is not None and (record.workflow_state or "") == "GRANTED":
+        raise PortalError(
+            message="Granted records are final and cannot be re-verified",
+            error_code="RECORD_TERMINAL",
+            status_code=409,
+        )
     body = await request.json()
     service = VerificationService()
     result = await service.initiate_verification(ip_record_id=record_id, ip_type=body.get("ip_type", "PATENT"), identifier=body.get("identifier", ""), title=body.get("title"), applicant=body.get("applicant"), inventor=body.get("inventor"), filing_date=body.get("filing_date"), country=body.get("country"), requested_by=current_user.get("id"))
@@ -160,12 +171,20 @@ async def retry_verification(attempt_id: str, current_user: dict[str, Any] = Dep
     persists a new attempt row, and refreshes the record's automated
     verification state. Institutional (HOD) history is never modified.
     """
+    if current_user.get("role") == "hod_admin":
+        raise AuthorizationError("HOD accounts are strictly read-only")
     attempt = (await db.execute(select(VerificationAttempt).where(VerificationAttempt.id == attempt_id))).scalar_one_or_none()
     if not attempt:
         raise NotFoundError("Verification attempt", attempt_id)
     record = (await db.execute(select(IpRecord).where(IpRecord.id == attempt.ip_record_id))).scalar_one_or_none()
     if not record:
         raise NotFoundError("IP record", attempt.ip_record_id)
+    if (record.workflow_state or "") == "GRANTED":
+        raise PortalError(
+            message="Granted records are final and cannot be re-verified",
+            error_code="RECORD_TERMINAL",
+            status_code=409,
+        )
     identifier = record.patent_number or record.application_number or record.design_number or record.serial_number or ""
     result = await verify_patent_or_design(
         ip_type=record.ip_type or "PATENT",
@@ -519,51 +538,7 @@ async def submit_institutional_verification(record_id: str, request: Request, cu
             error_code="RECORD_TERMINAL",
             status_code=409,
         )
-    # Staged workflow (items 2/10): HOD association acceptance and HOD manual
-    # verification are distinct stages bound to the SAME HOD.
-    from app.api.associations import _live_hod_request
-
-    hod_pending = await _live_hod_request(db, record.id, record.master_ip_id)
-    hod_accepted = await _live_hod_request(db, record.id, record.master_ip_id, accepted_only=True)
     if decision == "verify":
-        if hod_pending is not None:
-            raise PortalError(
-                message="HOD association acceptance is required before manual verification",
-                error_code="HOD_ASSOCIATION_PENDING",
-                status_code=409,
-                details={"hod_request_id": hod_pending.id},
-            )
-        if hod_accepted is not None and role == "hod_admin":
-            bound = hod_accepted.responder_id or hod_accepted.target_faculty_id or hod_accepted.recipient_id
-            if bound and bound != current_user.get("id"):
-                raise PortalError(
-                    message="Only the HOD associated with this record may perform manual verification",
-                    error_code="AUTHORIZATION_ERROR",
-                    status_code=403,
-                )
-        # BUG 3: a staged record with no ACCEPTED HOD request must not be
-        # verifiable — the HOD stage was skipped, not completed. The HOD (or
-        # admin) must first create/accept the HOD association.
-        if hod_accepted is None and (record.workflow_state or "") in _STAGED_WORKFLOW_STATES:
-            raise PortalError(
-                message="HOD association acceptance is required before manual verification",
-                error_code="HOD_ASSOCIATION_PENDING",
-                status_code=409,
-                details={"workflow_state": record.workflow_state},
-            )
-        # Exact business workflow: records in the multi-department HOD-review
-        # flow (or awaiting Super Admin grant) are decided ONLY through HOD
-        # review requests — direct manual verification would bypass the
-        # all-HODs-accepted rule.
-        if (record.workflow_state or "") in (
-            "HOD_REVIEW_PENDING", "HOD_REVIEW_IN_PROGRESS", "SUPER_ADMIN_GRANT_PENDING",
-        ):
-            raise PortalError(
-                message="This record is decided through HOD review requests; complete the pending HOD decisions first",
-                error_code="HOD_REVIEW_PENDING",
-                status_code=409,
-                details={"workflow_state": record.workflow_state},
-            )
         pending = await _pending_internal_approvals(db, record)
         if pending:
             # BUG 2: the 409 carries machine-readable progress (pending /
@@ -571,7 +546,7 @@ async def submit_institutional_verification(record_id: str, request: Request, cu
             # row is recorded for the blocked action (db.add happens below).
             raise PortalError(
                 message=(
-                    "HOD verification is blocked until required internal "
+                    "Institutional verification is blocked until required internal "
                     "faculty acceptance is recorded"
                 ),
                 error_code="ASSOCIATION_PENDING",

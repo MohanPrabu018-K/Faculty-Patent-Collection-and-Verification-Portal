@@ -1,16 +1,17 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import { LoginPage, MISSING_RESET_LINK_MESSAGE, friendlyAuthError } from './LoginPage';
+import { LoginPage, friendlyAuthError } from './LoginPage';
 
 const { apiStubs, loginMock } = vi.hoisted(() => ({
   apiStubs: {
     csrf: vi.fn(),
     me: vi.fn(),
     forgotPassword: vi.fn(),
+    verifyResetOtp: vi.fn(),
     resetPassword: vi.fn(),
   },
   loginMock: vi.fn(),
@@ -37,24 +38,78 @@ beforeEach(() => {
   apiStubs.csrf.mockReset();
   apiStubs.me.mockReset();
   apiStubs.forgotPassword.mockReset();
+  apiStubs.verifyResetOtp.mockReset();
   apiStubs.resetPassword.mockReset();
   loginMock.mockReset();
   vi.useRealTimers();
 });
 
-describe('LoginPage forgot/reset views (Bug 3: reset-link flow)', () => {
-  it('forgot view sends the request and shows the generic privacy message', async () => {
+describe('LoginPage forgot/OTP/reset flow', () => {
+  it('completes Forgot Password -> OTP verification -> Reset Password with resend countdown', async () => {
     const user = userEvent.setup();
-    apiStubs.forgotPassword.mockResolvedValue({ message: 'If the email is registered, a password reset link has been sent.' });
+    apiStubs.forgotPassword.mockResolvedValue({
+      message: 'If the email is registered, a 6-digit verification code has been sent.',
+      resend_after_seconds: 60,
+    });
+    apiStubs.verifyResetOtp.mockResolvedValue({
+      verified: true,
+      reset_token: 'rst_tok_once',
+      message: 'Verification code confirmed.',
+    });
+    apiStubs.resetPassword.mockResolvedValue({
+      message: 'Password has been reset successfully.',
+    });
+
     renderPage();
     await user.click(screen.getByRole('button', { name: /Forgot password/ }));
     await user.type(screen.getByLabelText('Email'), 'faculty@example.edu');
-    await user.click(screen.getByRole('button', { name: /Send reset link/ }));
+    await user.click(screen.getByRole('button', { name: /Send verification code/ }));
+
     await waitFor(() => expect(apiStubs.forgotPassword).toHaveBeenCalledWith('faculty@example.edu'));
     await screen.findByText(/If the email is registered/);
+    const resendBtn = screen.getByRole('button', { name: /Resend code in 60s/ });
+    expect(resendBtn).toBeDisabled();
+
+    await user.type(screen.getByLabelText('Verification code'), '123456');
+    await user.click(screen.getByRole('button', { name: /Verify code/ }));
+    await waitFor(() => expect(apiStubs.verifyResetOtp).toHaveBeenCalledWith('faculty@example.edu', '123456'));
+
+    await screen.findByText('Reset Password');
+    await user.type(screen.getByLabelText('New password'), 'brand-new-9');
+    await user.type(screen.getByLabelText('Confirm password'), 'brand-new-9');
+    await user.click(screen.getByRole('button', { name: /^Reset password$/ }));
+
+    await waitFor(() => expect(apiStubs.resetPassword).toHaveBeenCalledWith('faculty@example.edu', 'rst_tok_once', 'brand-new-9'));
+    await screen.findByText(/Password has been reset successfully/);
   });
 
-  it('forgot view shows the honest unavailable message on 503, never fake success', async () => {
+  it('enables Resend code after countdown expires', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    apiStubs.forgotPassword.mockResolvedValue({
+      message: 'If the email is registered, a 6-digit verification code has been sent.',
+      resend_after_seconds: 2,
+    });
+
+    renderPage();
+    await user.click(screen.getByRole('button', { name: /Forgot password/ }));
+    await user.type(screen.getByLabelText('Email'), 'faculty@example.edu');
+    await user.click(screen.getByRole('button', { name: /Send verification code/ }));
+
+    await screen.findByRole('button', { name: /Resend code in 2s/ });
+    expect(screen.getByRole('button', { name: /Resend code in 2s/ })).toBeDisabled();
+
+    await act(async () => {
+      vi.advanceTimersByTime(2200);
+    });
+
+    const resendEnabled = screen.getByRole('button', { name: /^Resend code$/ });
+    expect(resendEnabled).toBeEnabled();
+    await user.click(resendEnabled);
+    await waitFor(() => expect(apiStubs.forgotPassword).toHaveBeenCalledTimes(2));
+  });
+
+  it('shows honest 503 unavailable error without faking OTP success', async () => {
     const user = userEvent.setup();
     apiStubs.forgotPassword.mockRejectedValue(
       new Error('{"error":"EMAIL_UNAVAILABLE","message":"Password reset email is currently unavailable. Please contact the administrator."}'),
@@ -62,39 +117,32 @@ describe('LoginPage forgot/reset views (Bug 3: reset-link flow)', () => {
     renderPage();
     await user.click(screen.getByRole('button', { name: /Forgot password/ }));
     await user.type(screen.getByLabelText('Email'), 'faculty@example.edu');
-    await user.click(screen.getByRole('button', { name: /Send reset link/ }));
+    await user.click(screen.getByRole('button', { name: /Send verification code/ }));
     await screen.findByText(/Password reset email is currently unavailable/);
-    expect(screen.queryByText(/If the email is registered/)).toBeNull();
+    expect(screen.queryByLabelText('Verification code')).toBeNull();
     expect(screen.queryByText(/EMAIL_UNAVAILABLE/)).toBeNull();
-    expect(screen.queryByText(/"error"/)).toBeNull();
   });
 
-  it('forgot view exposes no manual token entry', async () => {    const user = userEvent.setup();
+  it('validates 6-digit OTP format and password confirmation client-side', async () => {
+    const user = userEvent.setup();
+    apiStubs.forgotPassword.mockResolvedValue({ message: 'Sent', resend_after_seconds: 60 });
+    apiStubs.verifyResetOtp.mockResolvedValue({ verified: true, reset_token: 'rst_1', message: 'OK' });
+
     renderPage();
     await user.click(screen.getByRole('button', { name: /Forgot password/ }));
-    expect(screen.queryByText(/Already have a reset token/)).toBeNull();
-    expect(screen.queryByRole('button', { name: /Enter reset token/ })).toBeNull();
-    expect(screen.queryByLabelText('Reset token')).toBeNull();
-  });
+    await user.type(screen.getByLabelText('Email'), 'faculty@example.edu');
+    await user.click(screen.getByRole('button', { name: /Send verification code/ }));
 
-  it('emailed /reset?token= link opens reset with passwords only (token auto-consumed)', async () => {
-    const user = userEvent.setup();
-    apiStubs.resetPassword.mockResolvedValue({ message: 'Password has been reset successfully.' });
-    renderPage(['/reset?token=abc123']);
-    expect(await screen.findByText('Reset Password')).toBeInTheDocument();
-    // No manual token field exists; the URL token is consumed automatically.
-    expect(screen.queryByLabelText('Reset token')).toBeNull();
-    expect(screen.queryByText(/Paste your reset token/)).toBeNull();
-    await user.type(screen.getByLabelText('New password'), 'brand-new-9');
-    await user.type(screen.getByLabelText('Confirm password'), 'brand-new-9');
-    await user.click(screen.getByRole('button', { name: /^Reset password$/ }));
-    await waitFor(() => expect(apiStubs.resetPassword).toHaveBeenCalledWith('abc123', 'brand-new-9'));
-    await screen.findByText(/Password has been reset successfully/);
-  });
+    await user.type(screen.getByLabelText('Verification code'), '12ab');
+    await user.click(screen.getByRole('button', { name: /Verify code/ }));
+    await screen.findByText(/Verification code must be 6 digits/);
+    expect(apiStubs.verifyResetOtp).not.toHaveBeenCalled();
 
-  it('mismatched passwords are rejected client-side with no API call', async () => {
-    const user = userEvent.setup();
-    renderPage(['/reset?token=abc123']);
+    await user.clear(screen.getByLabelText('Verification code'));
+    await user.type(screen.getByLabelText('Verification code'), '654321');
+    await user.click(screen.getByRole('button', { name: /Verify code/ }));
+    await screen.findByText('Reset Password');
+
     await user.type(screen.getByLabelText('New password'), 'brand-new-9');
     await user.type(screen.getByLabelText('Confirm password'), 'different-9');
     await user.click(screen.getByRole('button', { name: /^Reset password$/ }));
@@ -102,69 +150,35 @@ describe('LoginPage forgot/reset views (Bug 3: reset-link flow)', () => {
     expect(apiStubs.resetPassword).not.toHaveBeenCalled();
   });
 
-  it('/reset without a token shows the missing-link message and never calls the API', async () => {
-    const user = userEvent.setup();
+  it('/reset opens Forgot Password directly in OTP flow', async () => {
     renderPage(['/reset']);
-    await screen.findByText(MISSING_RESET_LINK_MESSAGE);
-    expect(screen.queryByLabelText('New password')).toBeNull();
-    expect(screen.queryByLabelText('Reset token')).toBeNull();
-    expect(apiStubs.resetPassword).not.toHaveBeenCalled();
-    // The recovery path leads back to the forgot view.
-    await user.click(screen.getByRole('button', { name: /Request a new password reset email/ }));
     expect(await screen.findByText('Forgot Password')).toBeInTheDocument();
-  });
-
-  it('invalid/expired token shows a friendly message, never raw backend JSON', async () => {
-    const user = userEvent.setup();
-    apiStubs.resetPassword.mockRejectedValue(
-      new Error('{"error":"AUTHENTICATION_ERROR","message":"Invalid or expired reset token","details":{}}'),
-    );
-    renderPage(['/reset?token=stale-token']);
-    await user.type(screen.getByLabelText('New password'), 'brand-new-9');
-    await user.type(screen.getByLabelText('Confirm password'), 'brand-new-9');
-    await user.click(screen.getByRole('button', { name: /^Reset password$/ }));
-    await screen.findByText(/reset link is invalid or has expired/);
-    expect(screen.queryByText(/AUTHENTICATION_ERROR/)).toBeNull();
-    expect(screen.queryByText(/"error"/)).toBeNull();
   });
 });
 
-describe('friendlyAuthError (Bug 3: no raw JSON in UI)', () => {
-  it('maps invalid/expired tokens to the friendly message', () => {
+describe('friendlyAuthError (no raw JSON in UI)', () => {
+  it('maps invalid/expired OTP errors cleanly', () => {
     expect(friendlyAuthError(
-      new Error('{"error":"AUTHENTICATION_ERROR","message":"Invalid or expired reset token","details":{}}'),
+      new Error('{"error":"AUTHENTICATION_ERROR","message":"Invalid or expired verification code","details":{}}'),
       'fallback',
-    )).toMatch(/reset link is invalid or has expired/);
+    )).toMatch(/verification code is invalid or has expired/);
   });
 
-  it('maps rate limiting to a friendly message', () => {
+  it('maps rate limiting and cooldown messages cleanly', () => {
     expect(friendlyAuthError(
-      new Error('{"error":"RATE_LIMIT_EXCEEDED","message":"Too many attempts. Please try again later."}'),
+      new Error('{"error":"RATE_LIMIT_EXCEEDED","message":"Please wait 60 seconds before requesting another verification code."}'),
       'fallback',
-    )).toMatch(/Too many attempts/);
+    )).toMatch(/Please wait 60 seconds/);
   });
 
-  it('maps SMTP-unavailable to the honest message, never raw JSON or fake success', () => {
+  it('maps EMAIL_UNAVAILABLE and FastAPI validation envelopes cleanly', () => {
     expect(friendlyAuthError(
-      new Error('{"error":"EMAIL_UNAVAILABLE","message":"Password reset email is currently unavailable. Please contact the administrator.","details":{}}'),
+      new Error('{"error":"EMAIL_UNAVAILABLE","message":"Password reset email is currently unavailable. Please contact the administrator."}'),
       'fallback',
     )).toBe('Password reset email is currently unavailable. Please contact the administrator.');
-  });
-
-  it('maps FastAPI validation envelopes to friendly text, never raw JSON', () => {
     expect(friendlyAuthError(
-      new Error('{"detail":[{"type":"value_error","loc":["body","email"],"msg":"value is not a valid email address","input":"x","ctx":{"reason":"bad"}}]}'),
+      new Error('{"detail":[{"type":"value_error","loc":["body","email"],"msg":"value is not a valid email address"}]}'),
       'fallback',
     )).toBe('Please enter a valid email address.');
-  });
-
-  it('passes through safe backend messages and never emits raw JSON', () => {
-    expect(friendlyAuthError(
-      new Error('{"error":"VALIDATION_ERROR","message":"Password must be at least 6 characters"}'),
-      'fallback',
-    )).toBe('Password must be at least 6 characters');
-    expect(friendlyAuthError(new Error('plain failure'), 'fallback')).toBe('plain failure');
-    expect(friendlyAuthError(new Error('{"error": broken'), 'fallback')).toBe('fallback');
-    expect(friendlyAuthError(null, 'fallback')).toBe('fallback');
   });
 });

@@ -26,12 +26,11 @@ function workflowGuidance(state: unknown): string | null {
     case 'FACULTY_APPROVAL_PENDING':
       return 'What you need to do: ask each listed internal faculty member to accept the association request.';
     case 'FACULTY_ASSOCIATION_COMPLETE':
-      return 'All required faculty approvals are recorded. HOD review routing is next.';
-    case 'HOD_REVIEW_PENDING':
-    case 'HOD_REVIEW_IN_PROGRESS':
-      return 'Faculty approvals are complete. Each relevant HOD must now explicitly accept or reject.';
-    case 'SUPER_ADMIN_GRANT_PENDING':
-      return 'All HOD reviews are accepted. The patent awaits Super Admin grant.';
+      return 'All required faculty approvals are recorded. Awaiting administrative verification / final Super Admin grant.';
+    case 'VERIFICATION_PENDING':
+      return 'Record is ready for verification.';
+    case 'GRANTED':
+      return 'This patent has been officially granted.';
     case 'DUPLICATE_REVIEW':
       return 'What you need to do: compare with the existing record below. No action is needed unless the records are unrelated.';
     case 'NEEDS_REVIEW':
@@ -304,7 +303,7 @@ export function RecordDetailPage() {
           const isReviewRequired = isProbable || isAmbiguous;
           const candidateName = contributor.faculty_name || contributor.faculty_id;
           const confidencePct = typeof contributor.match_confidence === 'number' ? Math.round(contributor.match_confidence * 100) : null;
-          const canReview = Boolean(isUploader || user?.role === 'hod_admin' || user?.role === 'super_admin');
+          const canReview = Boolean(isUploader || user?.role === 'super_admin');
           return (
             <div key={ckey} className="mini-card">
               <strong>{display(contributor.name)}</strong>
@@ -349,7 +348,7 @@ export function RecordDetailPage() {
         })}</div>}
       </SectionCard>
 
-      <SectionCard title="Official Verification" subtitle="Automated check against the official IP source. This is informational only — it is never required for workflow progress. Automated IP India verification is unavailable; HOD manual review below is the path to verification, never an automated pass.">
+      <SectionCard title="Official Verification" subtitle="Automated check against the official IP source. This is informational only — automated IP India checks are offline/rate-limited; institutional manual verification is tracked below.">
         <SectionList items={[
           { label: 'Automated official status', value: <StatusBadge value={String(record.verification_status || 'UNVERIFIED')} /> },
           ...((!record.verification_status || record.verification_status === 'VERIFICATION_REQUIRED')
@@ -488,14 +487,14 @@ function InstitutionalVerificationCard({ recordId }: { recordId: string }) {
   const inst = (data?.institutional ?? null) as Record<string, unknown> | null;
   const final = (data?.final_verification ?? null) as Record<string, unknown> | null;
   return (
-    <SectionCard title="Institutional Verification (HOD)" subtitle="Human department review — distinct from official IP India verification. Official state is never overwritten.">
+    <SectionCard title="Institutional Verification" subtitle="Administrative manual verification — distinct from official IP India verification. Official state is never overwritten.">
       {isLoading ? <div className="muted">Loading institutional state…</div> : error ? <div className="alert alert-error">{String(error)}</div> : (
         <div className="stack">
           <SectionList items={[
             { label: 'Official verification (automated)', value: <StatusBadge value={String(data?.official_verification_status || 'VERIFICATION_REQUIRED')} /> },
-            { label: 'Institutional verification (HOD manual check)', value: inst ? <StatusBadge value={String((inst.decision as string) === 'verify' ? 'INSTITUTIONALLY_VERIFIED' : String(inst.decision).toUpperCase())} /> : 'Pending HOD review' },
+            { label: 'Institutional verification (manual check)', value: inst ? <StatusBadge value={String((inst.decision as string) === 'verify' ? 'INSTITUTIONALLY_VERIFIED' : String(inst.decision).toUpperCase())} /> : 'Pending institutional review' },
             { label: 'Final verification', value: <StatusBadge value={String((final?.status as string) || data?.verification_status || 'VERIFICATION_REQUIRED')} /> },
-            ...(inst ? [{ label: 'Decided by (HOD)', value: display((inst.hod_faculty_id as string) || (inst.hod_user_id as string)) }, { label: 'Remarks', value: display(inst.remarks) }, { label: 'Evidence ref', value: display(inst.evidence_ref) }, { label: 'Decided at', value: display(inst.created_at) }] : []),
+            ...(inst ? [{ label: 'Decided by', value: display((inst.hod_faculty_id as string) || (inst.hod_user_id as string)) }, { label: 'Remarks', value: display(inst.remarks) }, { label: 'Evidence ref', value: display(inst.evidence_ref) }, { label: 'Decided at', value: display(inst.created_at) }] : []),
             ...(final?.rationale ? [{ label: 'Final rationale', value: display(final.rationale) }] : []),
             ...(Array.isArray(final?.missing_conditions) && (final.missing_conditions as unknown[]).length ? [{ label: 'Blocked by', value: (final.missing_conditions as unknown[]).map(String).join('; ') }] : []),
           ]} />

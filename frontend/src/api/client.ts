@@ -343,8 +343,12 @@ export const api = {
     if (res?.csrf_token) memCsrfToken = res.csrf_token;
     return res;
   },
-  forgotPassword: (email: string) => requestWithBody<{ message: string }>('/auth/forgot-password', { email }, { method: 'POST' }),
-  resetPassword: (token: string, newPassword: string) => requestWithBody<{ message: string }>('/auth/reset-password', { token, new_password: newPassword }, { method: 'POST' }),
+  forgotPassword: (email: string) =>
+    requestWithBody<{ message: string; resend_after_seconds?: number }>('/auth/forgot-password', { email }, { method: 'POST' }),
+  verifyResetOtp: (email: string, otp: string) =>
+    requestWithBody<{ verified: boolean; reset_token: string; message: string }>('/auth/verify-otp', { email, otp }, { method: 'POST' }),
+  resetPassword: (email: string, resetToken: string, newPassword: string) =>
+    requestWithBody<{ message: string }>('/auth/reset-password', { email, reset_token: resetToken, new_password: newPassword }, { method: 'POST' }),
   facultyDashboard: () => request<FacultyDashboardResponse>('/faculty/dashboard'),
   facultyRecords: (params = '', signal?: AbortSignal) => request<FacultyRecordsResponse>(`/faculty/my-records${params}`, { signal }),
   facultyRecordStatus: (recordId: string) => request<RecordStatusResponse>(`/faculty/${recordId}/status`),
@@ -423,14 +427,13 @@ export const api = {
   hodConflicts: () => request<{ conflicts: Array<Record<string, unknown>>; count: number }>('/hod/conflicts'),
   hodReports: () => request<Record<string, unknown>>('/hod/reports'),
   hodAudit: (params = '', signal?: AbortSignal) => request<{ audit_entries: Array<Record<string, unknown>>; total: number; page: number; per_page: number; total_pages: number }>(`/hod/audit${params}`, { signal }),
-  hodReminders: (body: { kind?: string }) => requestWithBody('/hod/reminders', body, { method: 'POST' }),
   excelImportPreview: (formData: FormData) => multipartRequest<ExcelPreviewResponse>('/admin/excel-import/preview', formData),
   excelImportRun: (formData: FormData) => multipartRequest<ExcelImportResult>('/admin/excel-import/import', formData),
   analyticsOverview: () => request<AnalyticsOverview>('/analytics/overview'),
   analyticsByFaculty: (params = '', signal?: AbortSignal) => request<{ faculty: Array<Record<string, unknown>>; total: number; page: number; per_page: number }>(`/analytics/by-faculty${params}`, { signal }),
   analyticsByDepartment: (params = '', signal?: AbortSignal) => request<{ departments: Array<Record<string, unknown>>; total: number; page: number; per_page: number }>(`/analytics/by-department${params}`, { signal }),
   analyticsTrends: (params = '') => request<{ trends: Array<{ date: string; value: number }> }>(`/analytics/trends${params}`),
-  createExport: (format = 'csv', filters?: Record<string, unknown>, selectedFields?: string[]) =>
+  createExport: (format: 'pdf' | 'excel' = 'pdf', filters?: Record<string, unknown>, selectedFields?: string[]) =>
     requestWithBody<{ job_id: string; format: string; status: string; created_at: string }>(`/exports/?format=${format}`, { filters: filters ?? {}, selected_fields: selectedFields ?? null }, { method: 'POST' }),
   exportStatus: (jobId: string) => request<Record<string, unknown>>(`/exports/${jobId}`),
   exportDownloadUrl: (jobId: string) => `${API_BASE}/exports/${jobId}/download`,

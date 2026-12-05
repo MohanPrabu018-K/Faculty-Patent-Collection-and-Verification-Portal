@@ -1,22 +1,20 @@
+import hashlib
+import re
 import secrets
-import smtplib
+import uuid
 from datetime import datetime, timedelta
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from typing import Any
 
 import structlog
 
 from app.api.deps import check_rate_limit, get_current_user
-from app.core.config import app_settings, brevo_settings, rate_limit_settings, smtp_settings
+from app.core.config import app_settings, rate_limit_settings, resend_settings
 from app.core.database import get_async_session
-from app.core.exceptions import AuthenticationError, RateLimitError
+from app.core.exceptions import AuthenticationError, PortalError, RateLimitError
 from app.core.logging import log_audit
 from app.services.transactional_email import (
-    active_email_provider,
-    is_email_configured,
-    render_reset_email,
-    send_reset_via_brevo,
+    active_password_reset_provider,
+    send_reset_otp_via_resend,
 )
 from app.core.security import (
     decode_jwt_token,
@@ -25,56 +23,18 @@ from app.core.security import (
     hash_password,
     verify_password,
 )
-from app.models.base import User, utcnow
+from app.models.base import PasswordResetOtp, User, utcnow
 
 from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
 logger = structlog.get_logger()
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
-
-
-def _send_reset_email(to_email: str, token: str, user_name: str) -> bool:
-    """Send password reset email via SMTP. Returns True if sent, False otherwise.
-
-    Kept as the SMTP fallback transport. When Brevo is configured the caller
-    prefers :func:`send_reset_via_brevo`; this function is unchanged so the
-    existing SMTP contract (and its tests) keeps working.
-    """
-    if not smtp_settings.smtp_enabled or not smtp_settings.smtp_host:
-        logger.info("smtp_disabled", reason="SMTP not configured")
-        return False
-
-    subject, _text_body, html_body, reset_link = render_reset_email(user_name, token)
-
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = subject
-    msg["From"] = f"{smtp_settings.smtp_from_name} <{smtp_settings.smtp_from_email}>"
-    msg["To"] = to_email
-    msg.attach(MIMEText(html_body, "html"))
-
-    try:
-        if smtp_settings.smtp_use_tls:
-            server = smtplib.SMTP(smtp_settings.smtp_host, smtp_settings.smtp_port, timeout=smtp_settings.smtp_timeout_seconds)
-            server.starttls()
-        else:
-            server = smtplib.SMTP(smtp_settings.smtp_host, smtp_settings.smtp_port, timeout=smtp_settings.smtp_timeout_seconds)
-
-        if smtp_settings.smtp_username and smtp_settings.smtp_password:
-            server.login(smtp_settings.smtp_username, smtp_settings.smtp_password)
-
-        server.sendmail(smtp_settings.smtp_from_email, to_email, msg.as_string())
-        server.quit()
-        logger.info("password_reset_email_sent", to_email=to_email)
-        return True
-    except Exception as exc:
-        logger.error("password_reset_email_failed", to_email=to_email, error=str(exc))
-        return False
 
 
 class LoginRequest(BaseModel):
@@ -86,9 +46,16 @@ class ForgotPasswordRequest(BaseModel):
     email: EmailStr
 
 
+class VerifyOtpRequest(BaseModel):
+    email: EmailStr
+    otp: str
+
+
 class ResetPasswordRequest(BaseModel):
-    token: str
+    email: EmailStr
     new_password: str
+    otp: str | None = None
+    reset_token: str | None = None
 
 
 def _set_csrf_cookie(response: Response, csrf_token: str) -> None:
@@ -345,9 +312,6 @@ async def refresh_token(request: Request, db: AsyncSession = Depends(get_async_s
             token = auth_header[7:].strip()
 
     if not token:
-        token = request.cookies.get("access_token")
-
-    if not token:
         raise AuthenticationError("Authentication credentials missing")
 
     payload = decode_jwt_token(
@@ -359,6 +323,11 @@ async def refresh_token(request: Request, db: AsyncSession = Depends(get_async_s
     if not payload:
         raise AuthenticationError(
             "Invalid or expired authentication token"
+        )
+
+    if payload.get("token_type") != "refresh":
+        raise AuthenticationError(
+            "Invalid token type: refresh token required"
         )
 
     subject = payload.get("sub")
@@ -473,6 +442,30 @@ async def get_csrf_token(response: Response) -> dict[str, str]:
     }
 
 
+_GENERIC_OTP_MESSAGE = "If the email is registered, a 6-digit verification code has been sent."
+_INVALID_OTP_MESSAGE = "Invalid or expired verification code"
+
+
+def _normalize_email(email: str) -> str:
+    return email.strip().lower()
+
+
+def _email_limit_digest(normalized_email: str) -> str:
+    return hashlib.sha256(normalized_email.encode("utf-8")).hexdigest()[:32]
+
+
+def _cooldown_response(seconds: int) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={
+            "error": "RATE_LIMIT_EXCEEDED",
+            "message": f"Please wait {seconds} seconds before requesting another verification code.",
+            "retry_after_seconds": seconds,
+        },
+        headers={"Retry-After": str(seconds)},
+    )
+
+
 @router.post("/forgot-password", status_code=status.HTTP_200_OK, response_model=None)
 async def forgot_password(
     request: Request,
@@ -480,26 +473,25 @@ async def forgot_password(
     db: AsyncSession = Depends(get_async_session),
 ) -> Any:
     """
-    Request a password reset token.
+    Request a 6-digit OTP for password reset, delivered exclusively via Resend.
 
-    Privacy: when email delivery is available, always returns the same
-    generic message regardless of whether the email exists, to avoid
-    leaking information about registered accounts. When SMTP is not
-    configured (delivery impossible), returns 503 EMAIL_UNAVAILABLE with
-    an honest message instead of fake success.
+    Privacy: when Resend is configured, returns identical responses and cooldown
+    throttles regardless of whether the email exists, preventing account
+    enumeration. When Resend is unconfigured, returns 503 EMAIL_UNAVAILABLE.
     """
-    client_ip = request.client.host if request.client else "unknown"
-
-    # Same abuse/enumeration throttle as login (multiplied in E2E so test
-    # suites exercising this endpoint are not throttled).
     import os
+
+    client_ip = request.client.host if request.client else "unknown"
+    normalized_email = _normalize_email(str(body.email))
+    email_digest = _email_limit_digest(normalized_email)
+
     is_e2e = os.environ.get("E2E_TEST", "").strip() in ("1", "true", "yes") or os.environ.get("APP_ENV", "").strip().lower() == "e2e"
-    forgot_limit = rate_limit_settings.login_per_ip * (10000 if is_e2e else 1)
+    forgot_ip_limit = rate_limit_settings.login_per_ip * (10000 if is_e2e else 1)
 
     try:
         await check_rate_limit(
-            key=f"forgot:{client_ip}",
-            limit=forgot_limit,
+            key=f"forgot:ip:{client_ip}",
+            limit=forgot_ip_limit,
             window_seconds=60,
         )
     except RateLimitError:
@@ -511,16 +503,9 @@ async def forgot_password(
             },
         )
 
-    # BUG 1 (production hardening): never fake email success. When NO email
-    # provider is configured (neither Brevo nor SMTP) no email can be
-    # dispatched, so return an honest service-unavailable message INSTEAD of
-    # the generic "link has been sent" text. This branch runs before the user
-    # lookup and is identical for registered and unregistered emails, so
-    # account-enumeration privacy is preserved. No reset token is minted when
-    # delivery is impossible.
-    provider = active_email_provider()
-    if provider is None:
-        logger.info("password_reset_unavailable", reason="no email provider configured")
+    provider = active_password_reset_provider()
+    if provider != "resend":
+        logger.info("password_reset_unavailable", reason="resend not configured")
         return JSONResponse(
             status_code=503,
             content={
@@ -532,75 +517,204 @@ async def forgot_password(
             },
         )
 
+    cooldown_seconds = max(int(resend_settings.otp_resend_cooldown_seconds), 1)
+    try:
+        await check_rate_limit(
+            key=f"forgot:cooldown:{email_digest}",
+            limit=1,
+            window_seconds=cooldown_seconds,
+        )
+    except RateLimitError:
+        return _cooldown_response(cooldown_seconds)
+
+    try:
+        await check_rate_limit(
+            key=f"forgot:email:{email_digest}",
+            limit=5,
+            window_seconds=3600,
+        )
+    except RateLimitError:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "error": "RATE_LIMIT_EXCEEDED",
+                "message": "Too many attempts. Please try again later.",
+            },
+        )
+
     result = await db.execute(
-        select(User).where(User.email == body.email)
+        select(User).where(func.lower(User.email) == normalized_email)
     )
     user = result.scalar_one_or_none()
 
     if user and user.is_active:
-        token = secrets.token_urlsafe(48)
-        expires_at = utcnow() + timedelta(hours=smtp_settings.reset_token_expiry_hours)
+        now = utcnow()
+        # Persistent DB cooldown check (multi-worker / restart safe)
+        existing_cooldown = (
+            await db.execute(
+                select(PasswordResetOtp)
+                .where(
+                    PasswordResetOtp.user_id == user.id,
+                    PasswordResetOtp.used_at.is_(None),
+                    PasswordResetOtp.invalidated_at.is_(None),
+                    PasswordResetOtp.cooldown_until > now,
+                )
+                .order_by(PasswordResetOtp.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing_cooldown is not None:
+            remaining = max(1, int((existing_cooldown.cooldown_until - now).total_seconds()))
+            return _cooldown_response(remaining)
 
-        from app.models.base import SecurityEvent
-        security_event = SecurityEvent(
-            id=secrets.token_urlsafe(16),
-            event_type="password_reset_requested",
-            user_id=user.id,
-            details={
-                "token_hash": hash_password(token),
-                "expires_at": expires_at.isoformat(),
-                "used": False,
-            },
+        # Invalidate any prior open OTPs for this user before issuing a fresh one.
+        await db.execute(
+            update(PasswordResetOtp)
+            .where(
+                PasswordResetOtp.user_id == user.id,
+                PasswordResetOtp.used_at.is_(None),
+                PasswordResetOtp.invalidated_at.is_(None),
+            )
+            .values(invalidated_at=now)
         )
-        db.add(security_event)
+
+        otp = f"{secrets.randbelow(1_000_000):06d}"
+        otp_id = str(uuid.uuid4())
+        expiry_minutes = max(int(resend_settings.otp_expiry_minutes), 1)
+        max_attempts = max(int(resend_settings.otp_max_attempts), 1)
+
+        otp_row = PasswordResetOtp(
+            id=otp_id,
+            user_id=user.id,
+            email=normalized_email,
+            otp_hash=hash_password(otp),
+            attempts=0,
+            max_attempts=max_attempts,
+            expires_at=now + timedelta(minutes=expiry_minutes),
+            cooldown_until=now + timedelta(seconds=cooldown_seconds),
+            created_at=now,
+        )
+        db.add(otp_row)
         await db.commit()
 
-        email_sent = False
-        if provider == "brevo":
-            # Brevo transactional email (no SMTP credentials needed). A
-            # provider-side failure still returns the generic message (a
-            # per-user failure code would leak account existence); the minted
-            # token stays valid so the user can retry.
-            brevo_result = await send_reset_via_brevo(
-                to_email=user.email,
-                token=token,
-                user_name=user.full_name or user.email,
-            )
-            email_sent = brevo_result.accepted
-        else:
-            email_sent = _send_reset_email(
-                to_email=user.email,
-                token=token,
-                user_name=user.full_name or user.email,
-            )
+        send_result = await send_reset_otp_via_resend(
+            to_email=user.email,
+            otp=otp,
+            user_name=user.full_name or user.email,
+            idempotency_key=f"password-reset-otp/{otp_id}",
+        )
+        email_sent = send_result.accepted
 
         if email_sent:
             log_audit(
                 actor="system",
-                action="PASSWORD_RESET_EMAIL_SENT",
+                action="PASSWORD_RESET_OTP_SENT",
                 target_type="user",
                 target_id=user.id,
                 status="success",
-                extra={"email": user.email},
+                extra={"email_provider": "resend", "message_id": send_result.message_id},
             )
         else:
             log_audit(
                 actor="system",
-                action="PASSWORD_RESET_EMAIL_FAILED",
+                action="PASSWORD_RESET_OTP_FAILED",
                 target_type="user",
                 target_id=user.id,
                 status="error",
-                extra={"email": user.email, "email_provider": provider, "smtp_configured": smtp_settings.smtp_enabled},
+                extra={"email_provider": "resend", "reason": send_result.reason, "http_status": send_result.http_status},
             )
 
         logger.info(
-            "password_reset_requested",
+            "password_reset_otp_requested",
             user_id=user.id,
             email_sent=email_sent,
         )
 
     return {
-        "message": "If the email is registered, a password reset link has been sent."
+        "message": _GENERIC_OTP_MESSAGE,
+        "resend_after_seconds": cooldown_seconds,
+    }
+
+
+@router.post("/verify-otp", status_code=status.HTTP_200_OK)
+async def verify_reset_otp(
+    request: Request,
+    body: VerifyOtpRequest,
+    db: AsyncSession = Depends(get_async_session),
+) -> dict[str, Any]:
+    """Verify a 6-digit password-reset OTP once and issue a single-use reset token."""
+    import os
+
+    client_ip = request.client.host if request.client else "unknown"
+    is_e2e = os.environ.get("E2E_TEST", "").strip() in ("1", "true", "yes") or os.environ.get("APP_ENV", "").strip().lower() == "e2e"
+    try:
+        await check_rate_limit(
+            key=f"verify-otp:ip:{client_ip}",
+            limit=max(rate_limit_settings.login_per_ip * (10000 if is_e2e else 1), 10),
+            window_seconds=60,
+        )
+    except RateLimitError:
+        raise PortalError(
+            message="Too many attempts. Please try again later.",
+            error_code="RATE_LIMIT_EXCEEDED",
+            status_code=429,
+        )
+
+    otp_code = (body.otp or "").strip()
+    if not re.fullmatch(r"\d{6}", otp_code):
+        raise PortalError(
+            message="Verification code must be 6 digits.",
+            error_code="VALIDATION_ERROR",
+            status_code=422,
+        )
+
+    normalized_email = _normalize_email(str(body.email))
+    now = utcnow()
+    otp_row = (
+        await db.execute(
+            select(PasswordResetOtp)
+            .where(
+                PasswordResetOtp.email == normalized_email,
+                PasswordResetOtp.used_at.is_(None),
+                PasswordResetOtp.invalidated_at.is_(None),
+            )
+            .order_by(PasswordResetOtp.created_at.desc())
+            .limit(1)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+
+    if otp_row is None:
+        raise AuthenticationError(_INVALID_OTP_MESSAGE)
+
+    if now > otp_row.expires_at:
+        otp_row.invalidated_at = now
+        await db.commit()
+        raise AuthenticationError(_INVALID_OTP_MESSAGE)
+
+    # One-time OTP verification enforcement: reject re-verification.
+    if otp_row.verified_at is not None or otp_row.attempts >= otp_row.max_attempts:
+        if otp_row.attempts >= otp_row.max_attempts and otp_row.invalidated_at is None:
+            otp_row.invalidated_at = now
+            await db.commit()
+        raise AuthenticationError(_INVALID_OTP_MESSAGE)
+
+    if not verify_password(otp_code, otp_row.otp_hash):
+        otp_row.attempts += 1
+        if otp_row.attempts >= otp_row.max_attempts:
+            otp_row.invalidated_at = now
+        await db.commit()
+        raise AuthenticationError(_INVALID_OTP_MESSAGE)
+
+    reset_token = secrets.token_urlsafe(32)
+    otp_row.verified_at = now
+    otp_row.reset_token_hash = hash_password(reset_token)
+    await db.commit()
+
+    return {
+        "verified": True,
+        "reset_token": reset_token,
+        "message": "Verification code confirmed. You may now set a new password.",
     }
 
 
@@ -609,81 +723,108 @@ async def reset_password(
     body: ResetPasswordRequest,
     db: AsyncSession = Depends(get_async_session),
 ) -> dict[str, str]:
-    """
-    Reset password using a valid token from forgot-password.
-    """
-    from app.models.base import SecurityEvent
-
-    result = await db.execute(
-        select(SecurityEvent)
-        .where(SecurityEvent.event_type == "password_reset_requested")
-        .order_by(SecurityEvent.created_at.desc())
-        .limit(50)
-    )
-    events = result.scalars().all()
-
-    matched_event = None
-    matched_user = None
-    for event in events:
-        details = event.details or {}
-        token_hash = details.get("token_hash", "")
-        expires_at_str = details.get("expires_at", "")
-        used = details.get("used", False)
-        if not token_hash or not expires_at_str:
-            continue
-        if used:
-            continue
-        try:
-            expires_at = datetime.fromisoformat(expires_at_str)
-        except (ValueError, TypeError):
-            continue
-        if utcnow() > expires_at:
-            continue
-        if verify_password(body.token, token_hash):
-            matched_event = event
-            matched_user = event.user_id
-            break
-
-    if not matched_event or not matched_user:
-        raise AuthenticationError("Invalid or expired reset token")
-
-    user_result = await db.execute(
-        select(User).where(User.id == matched_user)
-    )
-    user = user_result.scalar_one_or_none()
-    if not user:
-        raise AuthenticationError("User not found")
-
+    """Reset password using either a verified reset_token or an unverified 6-digit OTP."""
     if len(body.new_password) < 6:
-        from app.core.exceptions import PortalError
         raise PortalError(
             message="Password must be at least 6 characters",
             error_code="VALIDATION_ERROR",
             status_code=422,
         )
 
-    user.password_hash = hash_password(body.new_password)
+    if not body.reset_token and not body.otp:
+        raise PortalError(
+            message="Verification code or reset token is required",
+            error_code="VALIDATION_ERROR",
+            status_code=422,
+        )
 
-    matched_event.event_type = "password_reset_completed"
-    matched_event.details = {
-        **(matched_event.details or {}),
-        "used": True,
-        "completed_at": utcnow().isoformat(),
-    }
+    normalized_email = _normalize_email(str(body.email))
+    now = utcnow()
+    otp_row = (
+        await db.execute(
+            select(PasswordResetOtp)
+            .where(
+                PasswordResetOtp.email == normalized_email,
+                PasswordResetOtp.used_at.is_(None),
+                PasswordResetOtp.invalidated_at.is_(None),
+            )
+            .order_by(PasswordResetOtp.created_at.desc())
+            .limit(1)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+
+    if otp_row is None:
+        raise AuthenticationError(_INVALID_OTP_MESSAGE)
+
+    if now > otp_row.expires_at or otp_row.attempts >= otp_row.max_attempts:
+        otp_row.invalidated_at = now
+        await db.commit()
+        raise AuthenticationError(_INVALID_OTP_MESSAGE)
+
+    if body.reset_token:
+        valid = (
+            otp_row.verified_at is not None
+            and bool(otp_row.reset_token_hash)
+            and verify_password(body.reset_token, otp_row.reset_token_hash)
+        )
+        if not valid:
+            otp_row.attempts += 1
+            if otp_row.attempts >= otp_row.max_attempts:
+                otp_row.invalidated_at = now
+            await db.commit()
+            raise AuthenticationError(_INVALID_OTP_MESSAGE)
+    else:
+        otp_code = (body.otp or "").strip()
+        if not re.fullmatch(r"\d{6}", otp_code):
+            otp_row.attempts += 1
+            if otp_row.attempts >= otp_row.max_attempts:
+                otp_row.invalidated_at = now
+            await db.commit()
+            raise AuthenticationError(_INVALID_OTP_MESSAGE)
+        if otp_row.verified_at is not None or not verify_password(otp_code, otp_row.otp_hash):
+            otp_row.attempts += 1
+            if otp_row.attempts >= otp_row.max_attempts:
+                otp_row.invalidated_at = now
+            await db.commit()
+            raise AuthenticationError(_INVALID_OTP_MESSAGE)
+
+    user = (
+        await db.execute(select(User).where(User.id == otp_row.user_id))
+    ).scalar_one_or_none()
+    if not user or not user.is_active:
+        otp_row.invalidated_at = now
+        await db.commit()
+        raise AuthenticationError(_INVALID_OTP_MESSAGE)
+
+    user.password_hash = hash_password(body.new_password)
+    otp_row.verified_at = otp_row.verified_at or now
+    otp_row.used_at = now
+    otp_row.invalidated_at = now
+
+    # Invalidate every remaining active OTP row for this user upon password reset.
+    await db.execute(
+        update(PasswordResetOtp)
+        .where(
+            PasswordResetOtp.user_id == user.id,
+            PasswordResetOtp.invalidated_at.is_(None),
+        )
+        .values(invalidated_at=now)
+    )
 
     await db.commit()
 
     log_audit(
-        actor=matched_user,
+        actor=user.id,
         action="PASSWORD_RESET_COMPLETED",
         target_type="user",
-        target_id=matched_user,
+        target_id=user.id,
         status="success",
     )
 
     logger.info(
         "password_reset_completed",
-        user_id=matched_user,
+        user_id=user.id,
     )
 
     return {

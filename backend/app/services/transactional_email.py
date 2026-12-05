@@ -27,27 +27,46 @@ Security: the API key, reset tokens and complete reset URLs are NEVER logged.
 """
 from __future__ import annotations
 
+import asyncio
 import html as html_module
 from dataclasses import dataclass
 
 import httpx
 import structlog
 
-from app.core.config import brevo_settings, smtp_settings
+from app.core.config import brevo_settings, resend_settings, smtp_settings
 
 logger = structlog.get_logger()
 
-# Official Brevo transactional-email endpoint. A module constant (not an env
-# var) on purpose: the key must only ever be sent to Brevo itself.
+# Official Resend REST API endpoint for Password Reset OTP emails.
+RESEND_EMAILS_API_URL = "https://api.resend.com/emails"
+
+# Official Brevo transactional-email endpoint kept for unrelated workflows.
 BREVO_SMTP_API_URL = "https://api.brevo.com/v3/smtp/email"
 
 RESET_SUBJECT = "Reset Your Password - Faculty Patent Portal"
+RESET_OTP_SUBJECT = "Your Password Reset Code - Faculty Patent Portal"
+
+
+def active_password_reset_provider() -> str | None:
+    """Return ``"resend"`` when Resend is configured for OTP reset, else ``None``.
+
+    Password-reset OTP emails exclusively use Resend (never Brevo or SMTP).
+    """
+    if resend_settings.resend_api_key.strip() and resend_settings.resend_sender_email.strip():
+        return "resend"
+    return None
+
+
+def is_password_reset_email_configured() -> bool:
+    """True when Resend is configured to deliver password-reset OTP emails."""
+    return active_password_reset_provider() == "resend"
 
 
 def active_email_provider() -> str | None:
     """Return ``"brevo"`` / ``"smtp"`` when that provider is configured, else ``None``.
 
-    Brevo takes precedence: it needs no SMTP_* credentials at all.
+    Preserved for unrelated email configuration checks.
     """
     if brevo_settings.brevo_api_key.strip() and brevo_settings.brevo_sender_email.strip():
         return "brevo"
@@ -106,6 +125,174 @@ def render_reset_email(user_name: str, token: str) -> tuple[str, str, str, str]:
     </html>
     """
     return subject, text_body, html_body, reset_link
+
+
+def render_reset_otp_email(user_name: str, otp: str, expiry_minutes: int | None = None) -> tuple[str, str, str]:
+    """Return ``(subject, text_body, html_body)`` for a 6-digit OTP reset code."""
+    ttl = expiry_minutes if expiry_minutes is not None else resend_settings.otp_expiry_minutes
+    safe_name = html_module.escape(user_name or "", quote=True)
+    safe_otp = html_module.escape(otp, quote=True)
+    subject = RESET_OTP_SUBJECT
+    text_body = (
+        f"Hello {user_name},\n\n"
+        "You requested a password reset for your Faculty Patent Portal account.\n\n"
+        f"Your 6-digit verification code is: {otp}\n\n"
+        f"This code expires in {ttl} minutes and can only be used once.\n"
+        "If you did not request this, you can safely ignore this email.\n\n"
+        "Faculty Patent Portal"
+    )
+    html_body = f"""
+    <html>
+    <body style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #111827;">
+        <h2 style="color: #1a56db;">Password Reset Verification Code</h2>
+        <p>Hello {safe_name},</p>
+        <p>Use the 6-digit verification code below to reset your Faculty Patent Portal password:</p>
+        <div style="margin: 24px 0; text-align: center;">
+            <span style="display: inline-block; font-size: 28px; font-weight: 700; letter-spacing: 8px; padding: 14px 24px; background: #f3f4f6; border-radius: 8px; border: 1px solid #d1d5db;">{safe_otp}</span>
+        </div>
+        <p style="color: #4b5563; font-size: 14px;">This code expires in {ttl} minutes and can only be used once.</p>
+        <p style="color: #6b7280; font-size: 13px;">If you did not request this, you can safely ignore this email.</p>
+        <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 20px 0;">
+        <p style="color: #9ca3af; font-size: 12px;">Faculty Patent Portal</p>
+    </body>
+    </html>
+    """
+    return subject, text_body, html_body
+
+
+def build_resend_otp_payload(to_email: str, otp: str, user_name: str) -> dict:
+    """Build the JSON payload for ``POST https://api.resend.com/emails``."""
+    subject, text_body, html_body = render_reset_otp_email(user_name, otp)
+    sender_name = resend_settings.resend_sender_name.strip() or "Faculty Patent Portal"
+    sender_email = resend_settings.resend_sender_email.strip()
+    return {
+        "from": f"{sender_name} <{sender_email}>",
+        "to": [to_email],
+        "subject": subject,
+        "html": html_body,
+        "text": text_body,
+    }
+
+
+def _resend_headers(idempotency_key: str | None = None) -> dict[str, str]:
+    headers = {
+        "Authorization": f"Bearer {resend_settings.resend_api_key.strip()}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key[:256]
+    return headers
+
+
+def _retry_delay_seconds(response: httpx.Response | None, attempt: int) -> float:
+    if response is not None:
+        raw = response.headers.get("retry-after") or response.headers.get("Retry-After")
+        if raw:
+            try:
+                return min(max(float(raw), 0.05), 2.0)
+            except ValueError:
+                pass
+    return min(0.25 * (2**attempt), 2.0)
+
+
+async def send_reset_otp_via_resend(
+    to_email: str,
+    otp: str,
+    user_name: str,
+    idempotency_key: str | None = None,
+) -> EmailSendResult:
+    """Send a password-reset 6-digit OTP email through Resend HTTP API.
+
+    Retries transient network errors, 5xx responses, and 429 rate limits (honoring
+    ``Retry-After``); never retries other 4xx client errors. Never logs the API key
+    or raw OTP code.
+    """
+    if not (resend_settings.resend_api_key.strip() and resend_settings.resend_sender_email.strip()):
+        return EmailSendResult(provider="resend", status="NOT_CONFIGURED", reason="resend_not_configured")
+
+    payload = build_resend_otp_payload(to_email, otp, user_name)
+    timeout_s = max(float(resend_settings.resend_timeout_seconds), 1.0)
+    timeout = httpx.Timeout(timeout_s, connect=min(10.0, timeout_s))
+    headers = _resend_headers(idempotency_key=idempotency_key)
+    max_retries = max(int(resend_settings.resend_max_retries), 0)
+    to_domain = to_email.split("@")[-1] if "@" in to_email else "?"
+
+    last_result: EmailSendResult | None = None
+    for attempt in range(max_retries + 1):
+        response: httpx.Response | None = None
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(RESEND_EMAILS_API_URL, headers=headers, json=payload)
+        except httpx.TimeoutException:
+            logger.error("resend_reset_otp_timeout", to_domain=to_domain, attempt=attempt + 1)
+            last_result = EmailSendResult(provider="resend", status="PROVIDER_ERROR", reason="timeout")
+            if attempt < max_retries:
+                await asyncio.sleep(_retry_delay_seconds(None, attempt))
+                continue
+            return last_result
+        except httpx.HTTPError as exc:
+            logger.error("resend_reset_otp_request_failed", error_type=type(exc).__name__, attempt=attempt + 1)
+            last_result = EmailSendResult(provider="resend", status="PROVIDER_ERROR", reason="network_error")
+            if attempt < max_retries:
+                await asyncio.sleep(_retry_delay_seconds(None, attempt))
+                continue
+            return last_result
+
+        code = response.status_code
+        if 200 <= code < 300:
+            message_id: str | None = None
+            try:
+                body = response.json()
+                if isinstance(body, dict):
+                    raw_id = body.get("id")
+                    message_id = str(raw_id) if raw_id else None
+            except Exception:
+                logger.warning("resend_reset_otp_accepted_unparsed_body", http_status=code)
+            logger.info("resend_reset_otp_accepted", http_status=code, has_message_id=bool(message_id))
+            return EmailSendResult(
+                provider="resend",
+                status="ACCEPTED",
+                accepted=True,
+                http_status=code,
+                message_id=message_id,
+                reason="provider_accepted_not_delivered",
+            )
+        if code == 429:
+            logger.warning("resend_reset_otp_rate_limited", http_status=code, attempt=attempt + 1)
+            last_result = EmailSendResult(
+                provider="resend",
+                status="RATE_LIMITED",
+                http_status=code,
+                reason="provider_rate_limit",
+            )
+            if attempt < max_retries:
+                await asyncio.sleep(_retry_delay_seconds(response, attempt))
+                continue
+            return last_result
+        if 400 <= code < 500:
+            # Never retry non-429 4xx client errors; never log response body.
+            logger.error("resend_reset_otp_rejected", http_status=code)
+            return EmailSendResult(
+                provider="resend",
+                status="REJECTED",
+                http_status=code,
+                reason="provider_rejected",
+            )
+
+        logger.error("resend_reset_otp_provider_error", http_status=code, attempt=attempt + 1)
+        last_result = EmailSendResult(
+            provider="resend",
+            status="PROVIDER_ERROR",
+            http_status=code,
+            reason="provider_server_error",
+        )
+        if attempt < max_retries:
+            await asyncio.sleep(_retry_delay_seconds(response, attempt))
+            continue
+        return last_result
+
+    return last_result or EmailSendResult(provider="resend", status="PROVIDER_ERROR", reason="unknown")
 
 
 @dataclass

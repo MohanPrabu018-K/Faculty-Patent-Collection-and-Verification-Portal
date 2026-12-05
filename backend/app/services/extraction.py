@@ -79,8 +79,30 @@ def normalize_date(raw: Any) -> date | None:
         raw = str(raw)
 
     raw = _clean_inline_text(raw)
+    # Reject explicit IP India / placeholder sentinel dates
+    if re.fullmatch(r"0?1[/.\-]0?1[/.\-]1900", raw):
+        return None
+    # Strip disclaimer asterisks/bullets and spaces around month periods/commas:
+    # e.g. "* Aug. 16, 2011", "Oct . 9 , 2018", "18th day of March, 2025"
+    cleaned_date = raw.lstrip("*•· ").strip()
+    cleaned_date = re.sub(r"\s*,\s*", ", ", cleaned_date)
+    cleaned_date = re.sub(r"\s*\.\s*(?=\d|\s|,|$)", ". ", cleaned_date)
+    cleaned_date = re.sub(r"\b([A-Za-z]{3,9})\.", r"\1", cleaned_date)
+    # Merge single OCR space inside numeric date segments like "05/1 1/2025"
+    cleaned_date = re.sub(r"(?<=\d)\s+(?=\d(?:/|-|\.|$))", "", cleaned_date)
+    # Map common German patent-office month names (EP / PCT DE covers)
+    _de_months = {
+        "januar": "January", "februar": "February", "märz": "March", "maerz": "March",
+        "april": "April", "mai": "May", "juni": "June", "juli": "July",
+        "august": "August", "september": "September", "oktober": "October",
+        "november": "November", "dezember": "December",
+    }
+    for de_m, en_m in _de_months.items():
+        cleaned_date = re.sub(rf"\b{de_m}\b", en_m, cleaned_date, flags=re.IGNORECASE)
+    # Normalize "Sept" -> "Sep" for Python %b
+    cleaned_date = re.sub(r"\bSept\b", "Sep", cleaned_date, flags=re.IGNORECASE)
     # Strip ordinal suffixes: 1st, 2nd, 3rd, 4th, 12th, 22nd, etc.
-    cleaned_date = re.sub(r"(?<=\d)(st|nd|rd|th)\b", "", raw, flags=re.IGNORECASE)
+    cleaned_date = re.sub(r"(?<=\d)(st|nd|rd|th)\b", "", cleaned_date, flags=re.IGNORECASE)
     # Remove phrases like 'day of' or weekday names
     cleaned_date = re.sub(r"\bday\s+of\b", "", cleaned_date, flags=re.IGNORECASE)
     cleaned_date = re.sub(r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", "", cleaned_date, flags=re.IGNORECASE)
@@ -102,6 +124,8 @@ def normalize_date(raw: Any) -> date | None:
         "%b %d %Y",
         "%d %B %Y",
         "%d %b %Y",
+        "%d. %B %Y",
+        "%d. %b %Y",
         "%d %B, %Y",
         "%d %b, %Y",
         "%Y %m %d",
@@ -110,7 +134,9 @@ def normalize_date(raw: Any) -> date | None:
     for candidate in (cleaned_date, raw):
         for fmt in formats:
             try:
-                return datetime.strptime(candidate, fmt).date()
+                parsed = datetime.strptime(candidate, fmt).date()
+                if 1900 < parsed.year <= 2100 or (parsed.year == 1900 and parsed > date(1900, 1, 1)):
+                    return parsed
             except ValueError:
                 continue
 
@@ -124,10 +150,12 @@ def normalize_date(raw: Any) -> date | None:
     if cleaned not in (cleaned_date, raw):
         for fmt in formats:
             try:
-                return datetime.strptime(
+                parsed = datetime.strptime(
                     cleaned,
                     fmt,
                 ).date()
+                if 1900 < parsed.year <= 2100 or (parsed.year == 1900 and parsed > date(1900, 1, 1)):
+                    return parsed
             except ValueError:
                 continue
 
@@ -169,22 +197,42 @@ def normalize_year(raw: str) -> int | None:
 # ============================================================
 
 def normalize_patent_number(raw: str) -> str | None:
-    """Normalize patent number."""
+    """Normalize patent number and strip internal USPTO/EPO zero-padding when clear."""
     if not raw:
         return None
+    raw_s = raw.strip()
+    up_raw = raw_s.upper()
+    if "://" in raw_s or up_raw.startswith(("HTTP", "WWW.")) or ".ASPX" in up_raw or "QR" == up_raw:
+        return None
 
-    normalized = raw.strip().upper()
-
-    normalized = re.sub(
-        r"[^A-Z0-9\-]",
-        "",
-        normalized,
-    )
+    normalized = up_raw
+    normalized = re.sub(r"[^A-Z0-9\-]", "", normalized)
+    if not re.search(r"\d", normalized) or len(normalized) > 24:
+        return None
+    # Strip internal leading zeros after US/EP country code (e.g. US010093965B2 -> US10093965B2,
+    # EP003123456B1 -> EP3123456B1) while leaving shorter synthetic IDs untouched.
+    m = re.match(r"^(US|EP)0+([1-9]\d{5,}[A-Z]\d*)$", normalized)
+    if m:
+        normalized = f"{m.group(1)}{m.group(2)}"
 
     if len(normalized) >= 4:
         return normalized
 
     return None
+
+
+def _is_publication_only_identifier(ident: str, full_text: str = "") -> bool:
+    """True when an identifier is a published application (WO A1/A2, US20xx A1, EP A1/A2, IN A), not a grant."""
+    up = (ident or "").strip().upper()
+    if re.match(r"^WO\d{4}", up):
+        return True
+    if re.match(r"^US20\d{2}\d{5,}A\d*$", up):
+        return True
+    if re.match(r"^(?:EP|IN)\d+A\d*$", up):
+        return True
+    if "(12) patent application publication" in full_text.lower() and not re.search(r"\(45\)\s*(?:date\s+of\s+patent|date\s+of\s+publication\s+and\s+mention\s+of\s+the\s+grant)", full_text, re.IGNORECASE):
+        return True
+    return False
 
 
 def normalize_design_number(raw: str) -> str | None:
@@ -218,6 +266,8 @@ def normalize_application_number(raw: str) -> str | None:
         "",
         normalized,
     )
+    if not re.search(r"\d", normalized):
+        return None
 
     if len(normalized) >= 3:
         return normalized
@@ -508,35 +558,45 @@ class StructuredExtractionService:
     ):
         """Extract patent fields."""
 
-        if qr_data:
-            patent_number = (
-                normalize_patent_number(
-                    qr_data
-                )
-            )
+        # Multi-record Section 43(2) / tabular journal pages list 8+ patents without individual
+        # certificate fields; avoid misinterpreting table column headers as a single record.
+        is_multi_record_table = bool(
+            re.search(r"publication\s+under\s+section\s+43\(2\)\s+in\s+respect\s+of\s+the\s+grant", text, re.IGNORECASE)
+        )
 
+        if qr_data and not is_multi_record_table:
+            patent_number = normalize_patent_number(qr_data)
             if patent_number:
-                self.evidence_tracker.add(
-                    "patent_number",
-                    patent_number,
-                    "qr_code",
-                    0.9,
-                    qr_data,
-                )
+                if _is_publication_only_identifier(patent_number, text):
+                    self.evidence_tracker.add(
+                        "publication_number",
+                        patent_number,
+                        "qr_code",
+                        0.9,
+                        qr_data,
+                    )
+                else:
+                    self.evidence_tracker.add(
+                        "patent_number",
+                        patent_number,
+                        "qr_code",
+                        0.9,
+                        qr_data,
+                    )
 
         if (
-            "patent_number"
-            not in self.evidence_tracker.evidence
+            "patent_number" not in self.evidence_tracker.evidence
+            and not is_multi_record_table
         ):
             patterns = [
-                r"patent\s+no\.?\s*[:\-]?\s*"
-                r"([A-Z0-9][A-Z0-9/\-]*)",
-
-                r"patent\s+number\s*[:\-]?\s*"
-                r"([A-Z0-9][A-Z0-9/\-]*)",
-
-                r"no\.?\s*patent\s*[:\-]?\s*"
-                r"([A-Z0-9][A-Z0-9/\-]*)",
+                r"\(10\)\s*patent\s*no\.?\s*[:\-]\s*([A-Z]{0,2}\s*[0-9][0-9,\s/\-]*[A-Z]?\d*)",
+                r"\(11\)\s*([A-Z]{2}\s*[0-9][0-9\s,\-]*B\d*)",
+                r"\(11\)\s*patent\s*(?:no\.?|number)\s*[:\-]?\s*([A-Z0-9][0-9,\s\-]*)",
+                r"(?<!\d)11\)\s*\n?\s*([0-9][0-9,]{5,})",
+                r"patent\s+no\.?\s*(\d{5,8})\s*\([A-Z0-9/\-]+\)\s*,?\s*dated\s+\d",
+                r"patent\s+no\.?\s*[:\-=>]\s*([A-Z0-9][A-Z0-9/\-, ]*?[0-9][A-Z0-9/\-]*)",
+                r"patent\s+number\s*[:\-=>]\s*([A-Z0-9][A-Z0-9/\-, ]*?[0-9][A-Z0-9/\-]*)",
+                r"no\.?\s*patent\s*[:\-]\s*([A-Z0-9][A-Z0-9/\-]*)",
             ]
 
             for pattern in patterns:
@@ -549,13 +609,15 @@ class StructuredExtractionService:
                 if not match:
                     continue
 
-                patent_number = (
-                    normalize_patent_number(
-                        match.group(1)
-                    )
-                )
+                raw_pat = match.group(1).strip()
+                if pattern.startswith(r"(?<!\d)11\)") and "united states patent" in text.lower():
+                    raw_pat = f"US{raw_pat}A"
+                elif re.fullmatch(r"[0-9,]+", raw_pat) and "patent number" in pattern and "united states patent" in text.lower():
+                    raw_pat = f"US{raw_pat}A"
 
-                if patent_number:
+                patent_number = normalize_patent_number(raw_pat)
+
+                if patent_number and not _is_publication_only_identifier(patent_number, text):
                     self.evidence_tracker.add(
                         "patent_number",
                         patent_number,
@@ -563,29 +625,24 @@ class StructuredExtractionService:
                         0.6,
                         qr_data,
                     )
-
                     break
 
         # ----------------------------------------------------
         # Application number (patent application publications / journals).
-        #
-        # WIPO ST.16 numbered field, e.g.:
-        #   (21) Application No.202441103691 A
-        # Generic form, e.g.:
-        #   Application No: 202441103691
         # ----------------------------------------------------
 
         if (
-            "application_number"
-            not in self.evidence_tracker.evidence
+            "application_number" not in self.evidence_tracker.evidence
+            and not is_multi_record_table
         ):
             app_patterns = [
-                r"\(21\)\s*application\s*no\.?"
-                r"\s*([0-9][0-9A-Z/\-]*)",
-
-                r"application\s*(?:number|no\.?)"
-                r"\s*[:\-\s]\s*"
-                r"([A-Z0-9][A-Z0-9/\-]*)",
+                r"\(21\)\s*(?:international\s+)?application\s*(?:no\.?|number)\s*[:\-]?\s*([A-Z0-9][0-9A-Z/\-]+)",
+                r"\(21\)\s*internationales\s+aktenzeichen\s*[:\-]?\s*([A-Z0-9/\-]+)",
+                r"\(21\)\s*anmeldenummer\s*[:\-]?\s*([0-9][0-9.\-]+)",
+                r"\(21\)\s*appl\.?\s*no\.?\s*[:\-]?\s*([0-9][0-9/\-,]+)",
+                r"(?<!\d)21\s+appl\.?\s*no\.?\s*[:\-]?\s*([0-9][0-9/\-,]+)",
+                r"patent\s+no\.?\s*\d{5,8}\s*\(([0-9A-Z/\-]*\d[0-9A-Z/\-]*)\)",
+                r"application\s*(?:number|no\.?)\s*[:\-=>]?\s*([A-Z0-9][A-Z0-9/\-]*\d[A-Z0-9/\-]*)",
             ]
 
             for pattern in app_patterns:
@@ -614,39 +671,34 @@ class StructuredExtractionService:
                     )
                     break
 
-        title_match = re.search(
-            r"title(?:\s+of\s+the\s+invention)?"
-            r"\s*[:\-]\s*(.+?)" + FIELD_BLANK_LINE,
-            text,
-            re.IGNORECASE,
-        )
-
-        if title_match:
-            title = _clean_inline_text(
-                title_match.group(1)
+        # ----------------------------------------------------
+        # Title extraction: explicit Title labels first (with DOTALL),
+        # then WIPO ST.9 (54) / OCR (64) fallback for US/EP/WO specs.
+        # ----------------------------------------------------
+        extracted_title = self._extract_patent_title(text, is_multi_record_table=is_multi_record_table)
+        if extracted_title:
+            self.evidence_tracker.add(
+                "title",
+                extracted_title[:300],
+                "ocr_text",
+                0.7,
+                qr_data,
             )
 
-            if title:
-                self.evidence_tracker.add(
-                    "title",
-                    title[:300],
-                    "ocr_text",
-                    0.6,
-                    qr_data,
-                )
-
         _DATE_TOKEN = (
-            r"(\d{1,2}(?:st|nd|rd|th)?[\s/.\-]+(?:[A-Za-z]+|\d{1,2})[\s/.\-]+(?:\d{4}|\d{2})"
-            r"|\d{4}[\s/.\-]+\d{1,2}[\s/.\-]+\d{1,2}"
-            r"|\d{1,2}(?:st|nd|rd|th)?\s+(?:day\s+of\s+)?[A-Za-z]+,?\s+\d{4}"
-            r"|[A-Za-z]+\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4})"
+            r"(\*?\s*\d{1,2}(?:st|nd|rd|th)?[\s/.\-]+(?:[A-Za-zäöüÄÖÜ]+|\d[\s\d]{0,2})[\s/.\-]+(?:\d{4}|\d{2})"
+            r"|\*?\s*\d{4}[\s/.\-]+\d{1,2}[\s/.\-]+\d{1,2}"
+            r"|\*?\s*\d{1,2}(?:st|nd|rd|th)?\s+(?:day\s+of\s+)?[A-Za-zäöüÄÖÜ]+,?\s+\d{4}"
+            r"|\*?\s*[A-Za-z]+\s*\.?\s+\d{1,2}(?:st|nd|rd|th)?\s*,?\s+\d{4})"
         )
 
         filing_patterns = [
-            rf"(?:\(22\)\s*)?(?:date\s+of\s+filing(?:\s+of\s+application)?|filing\s+date|application\s+date)\s*[:\-]?\s*(?:\n\s*)?{_DATE_TOKEN}",
-            r"(?:\(22\)\s*)?date\s+of\s+filing(?:\s+of\s+application)?\s*[:\-]?\s*([^\n]+)",
-            r"filing\s+date\s*[:\-]?\s*([^\n]+)",
-            r"application\s+date\s*[:\-]?\s*([^\n]+)",
+            rf"\(22\)\s*(?:date\s+of\s+filing(?:\s+of\s+application)?|international\s+filing\s+date|internationales\s+anmeldedatum|anmeldetag|filed)\s*[:\-]?\s*(?:\n\s*)?{_DATE_TOKEN}",
+            rf"patent\s+no\.?\s*\d{{5,8}}\s*\([A-Z0-9/\-]+\)\s*,?\s*dated\s+{_DATE_TOKEN}\s+granted\s+on",
+            rf"(?:\bdate\s+of\s+filing(?:\s+of\s+application)?|filing\s+date|application\s+date|\b22\s+filed)\s*[:\-=>]?\s*(?:\n\s*)?{_DATE_TOKEN}",
+            r"(?:\(22\)\s*)?date\s+of\s+filing(?:\s+of\s+application)?\s*[:\-=>]?\s*([^\n]+)",
+            r"\bfiling\s+date\s*[:\-=>]?\s*([^\n]+)",
+            r"\bapplication\s+date\s*[:\-=>]?\s*([^\n]+)",
         ]
 
         for pattern in filing_patterns:
@@ -662,8 +714,9 @@ class StructuredExtractionService:
             raw = _clean_inline_text(
                 match.group(1)
             )
-
-            normalized = normalize_date(raw)
+            # In scanned WIPO/EP docs, a parenthetical numeric date often follows localized date
+            paren_date = re.search(r"\((\d{2}[./-]\d{2}[./-]\d{4})\)", raw)
+            normalized = normalize_date(paren_date.group(1) if paren_date else raw) or normalize_date(raw)
 
             if normalized:
                 self.evidence_tracker.add(
@@ -675,24 +728,11 @@ class StructuredExtractionService:
                 )
                 break
 
-            year = normalize_year(raw)
-
-            if year:
-                self.evidence_tracker.add(
-                    "filing_date",
-                    year,
-                    "ocr_text",
-                    0.3,
-                    qr_data,
-                )
-                break
-
         publication_patterns = [
-            rf"(?:\(43\)|\(45\))?\s*(?:date\s+of\s+publication(?:\s+of\s+application)?|publication\s+date|published\s+date)\s*[:\-]?\s*(?:\n\s*)?{_DATE_TOKEN}",
-            r"(?:\(43\)|\(45\))\s*(?:date\s+of\s+publication(?:\s+of\s+application)?|publication\s+date|published\s+date)\s*[:\-]?\s*(?:\n\s*)?([^\n]+)",
-            r"date\s+of\s+publication(?:\s+of\s+application)?\s*[:\-]?\s*([^\n]+)",
-            r"publication\s+date\s*[:\-]?\s*([^\n]+)",
-            r"published\s+date\s*[:\-]?\s*([^\n]+)",
+            rf"(?:\(43\)\s*)?(?:date\s+of\s+publication(?:\s+of\s+application)?|publication\s+date|published\s+date)\s*(?!of\s+patent\s+grant)[:\-]?\s*(?:\n\s*)?{_DATE_TOKEN}",
+            r"\(43\)\s*(?:date\s+of\s+publication(?:\s+of\s+application)?|publication\s+date|published\s+date)\s*[:\-]?\s*(?:\n\s*)?([^\n]+)",
+            r"date\s+of\s+publication\s+of\s+application\s*[:\-]?\s*([^\n]+)",
+            r"(?:publication\s+date|published\s+date)\s*[:\-]?\s*([^\n]+)",
         ]
 
         for pattern in publication_patterns:
@@ -733,16 +773,25 @@ class StructuredExtractionService:
                 break
 
         grant_patterns = [
+            rf"granted\s+on\s+dated\s*[:\-]?\s*{_DATE_TOKEN}",
             rf"(?:\(45\)\s*)?(?:date\s+of\s+(?:grant|publication\s+of\s+patent\s+grant)(?:\s+of\s+[A-Za-z]+)?|grant\s+date|date\s+granted|granted\s+on)\s*[:\-]?\s*(?:\n\s*)?{_DATE_TOKEN}",
-            rf"granted\s*[:\-]\s*(?:\n\s*)?{_DATE_TOKEN}",
-            r"(?:\(45\)\s*)?(?:date\s+of\s+(?:grant|publication\s+of\s+patent\s+grant)|grant\s+date|date\s+granted|granted\s+on)\s*[:\-]?\s*(?:\n\s*)?([^\n]+)",
+            rf"\(45\)\s*date\s+of\s+patent\s*[:\-]?\s*(?:\n\s*)?{_DATE_TOKEN}",
+            rf"\(45\)\s*date\s+of\s+publication\s+and\s+mention\s+of\s+the\s+grant\s+of\s+the\s+patent\s*[:\-]?\s*(?:\n\s*)?{_DATE_TOKEN}",
+            rf"\(45\)\s*veröffentlichungstag\s+und\s+bekanntmachung\s+des\s+hinweises\s+auf\s+die\s+patenterteilung\s*[:\-]?\s*(?:\n\s*)?{_DATE_TOKEN}",
+            rf"\(45\)\s*\n?\s*date\s+of\s+patent\s*[:\-]?\s*\n?\s*{_DATE_TOKEN}",
+            rf"(?<!\d)45\)\s*\n?\s*{_DATE_TOKEN}",
+            rf"\bgranted\s*[:\-]\s*(?:\n\s*)?{_DATE_TOKEN}",
+            r"(?:\(45\)\s*)?(?:date\s+of\s+(?:grant|publication\s+of\s+patent\s+grant)|grant\s+date|date\s+granted|granted\s+on|date\s+of\s+patent)\s*[:\-]?\s*(?:\n\s*)?([^\n]+)",
+            rf"\bdated\s+this\s+{_DATE_TOKEN}",
         ]
 
+        # Never fabricate a full date from a bare integer year (or guess when grant_date
+        # is missing/ambiguous); leave grant_date empty so manual verification can review.
         for pattern in grant_patterns:
-            grant_match = re.search(
-                pattern,
-                text,
-                re.IGNORECASE,
+            grant_match = (
+                None
+                if is_multi_record_table
+                else re.search(pattern, text, re.IGNORECASE | re.DOTALL)
             )
 
             if grant_match:
@@ -762,49 +811,20 @@ class StructuredExtractionService:
                     )
                     break
 
-                year = normalize_year(raw)
-
-                if year:
-                    self.evidence_tracker.add(
-                        "grant_date",
-                        year,
-                        "ocr_text",
-                        0.3,
-                        qr_data,
-                    )
-                    break
-
-        grant_year_match = re.search(
-            r"(?:grant\s+date|date\s+of\s+grant|granted\s+on|date\s+granted|granted)\s*[:\-]\s*(\d{4})\b",
-            text,
-            re.IGNORECASE,
-        )
-        if grant_year_match and not self.evidence_tracker.get("grant_date"):
-            year = normalize_year(grant_year_match.group(1))
-            if year:
-                self.evidence_tracker.add(
-                    "grant_date",
-                    year,
-                    "ocr_text",
-                    0.3,
-                    qr_data,
-                )
-
         # ----------------------------------------------------
         # Inventors.
-        #
-        # Journal form uses the WIPO ST.16 (72) numbered-inventor list, e.g.:
-        #   (72)Name of Inventor :
-        #      1)Dr. N. DEVAKIRUBAI
-        #      2)N. PUSHPA
-        # Plain form ("Inventor(s): ...") is kept as fallback.
         # ----------------------------------------------------
 
-        inventors = self._extract_journal_inventors(
-            text
+        inventors = (
+            []
+            if is_multi_record_table
+            else self._extract_journal_inventors(text)
         )
 
-        if not inventors:
+        if not inventors and not is_multi_record_table:
+            inventors = self._extract_st9_inventors(text, extracted_title=extracted_title)
+
+        if not inventors and not is_multi_record_table:
             inventor_match = re.search(
                 r"inventors?\s*[:\-]\s*"
                 r"(.+?)" + FIELD_BLANK_LINE,
@@ -888,22 +908,245 @@ class StructuredExtractionService:
                     qr_data,
                 )
 
+    def _extract_patent_title(self, text: str, *, is_multi_record_table: bool = False) -> str | None:
+        """Extract patent title from explicit Indian/certificate labels or WIPO ST.9 (54) blocks."""
+        if is_multi_record_table:
+            return None
+
+        # 0. Indian Rule 74 Patent Certificate granting sentence ("...for an invention entitled <TITLE> as disclosed...")
+        cert_match = re.search(
+            r"(?:granted\s+to\s+the\s+patentee\s+)?for\s+an\s+invention\s+entitled\s+[\"“']?(.+?)[\"”']?\s+as\s+disclosed\s+in\s+the\s+(?:[^\w\s]{1,3}\s+)*(?:above|aboye)",
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if cert_match:
+            cleaned_cert = _clean_inline_text(cert_match.group(1))
+            if cleaned_cert and len(cleaned_cert) >= 3:
+                return cleaned_cert
+
+        # 1. Explicit INID-tagged "(54)/(64)/(4) Title:" (allows single short continuation word across blank line, stops before IPC/diagrams)
+        inid_explicit = re.search(
+            r"(?:\(\s*(?:54|64|4)\s*\)|(?<!\d)(?:54|64|4)\))\s*title(?:\s+of\s+the\s+invention)?\s*[:\-]\s*(.+?)"
+            r"(?=\n\s*(?:\(\s*\d{2}\s*\)|\(\s*[A-Z]\d\s*\)|[G58]7\)|abstract\s*:)"
+            r"|\n\s*\n\s*(?:[:;|]|international|abstract|applicant|inventor|\(\s*10\s*\)|INNA\b|[A-Z]\d{2}[A-Z])"
+            r"|\n\s*\n(?![A-Za-z\-]{2,24}\s*(?:\n\s*\n|$))|$)",
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if inid_explicit:
+            cleaned = _clean_inline_text(inid_explicit.group(1))
+            if cleaned and len(cleaned) >= 3:
+                return cleaned
+
+        # 1b. Plain "Title of the invention :" / "Title:" (multiline-safe up to blank line / next tag)
+        explicit = re.search(
+            r"title(?:\s+of\s+the\s+invention)?\s*[:\-]\s*(.+?)"
+            r"(?=\n\s*(?:\(\s*\d{2}\s*\)|\(\s*[A-Z]\d\s*\)|abstract\s*:)|\n\s*\n|$)",
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if explicit:
+            raw_t = explicit.group(1)
+            cleaned = _clean_inline_text(raw_t)
+            if cleaned and len(cleaned) >= 3:
+                return cleaned
+
+        # 2. WIPO ST.9 (54) / USPTO OCR "54 ..." / WIPO OCR "(64) Tit..." or "64) Tit..." title blocks
+        st9_match = re.search(
+            r"(?:\(\s*54\s*\)|(?:^|\n)\s*54\s+|\(?\s*64\s*\)\s*Tit[^\n]*\n)(?:\s*\(?\d{2}\)?\s*\n)*(.+?)"
+            r"(?=\n\s*(?:\(\s*(?:51|52|57|58|71|72|73|75|76|84|86|87)\s*\)|71\s+|72\s+|73\s+|75\s+|Int\.?\s*Cl|Assignee|Inventors?)|\n\s*\n|$)",
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if st9_match:
+            block = st9_match.group(1)
+            # Strip interleaved right-column noise like "(56) References Cited", citations "4,837,049 A ..."
+            lines: list[str] = []
+            for ln in block.splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                if re.fullmatch(r"\(?\d{2}\)?", s):
+                    continue
+                if re.match(r"^(?:\(\s*56\s*\)|References\s+Cited\b|U\.S\.\s+PATENT\s+DOCUMENTS\b|\d[\d,.]+\s+[AB]\d?(?:\s|\*|$)|\d{1,2}/\d{4}\s+[A-Z])", s, re.I):
+                    continue
+                lines.append(s)
+
+            # On EP B1 documents (54) often has German + English + French translations (e.g.
+            # "(54) AN ARRANGEMENT... \n ANORDNUNG... \n AGENCEMENT..." or German first then English)
+            # Stop at non-English German/French title translations if identifiable
+            filtered: list[str] = []
+            for s in lines:
+                low = s.lower()
+                if re.match(r"^(?:bezeichnung|titel)\s*[:\-]", low):
+                    continue
+                filtered.append(s)
+            if filtered:
+                # Heuristic for German/French multi-language (54) blocks on EP B1 PDFs:
+                # Re-join wrapped paragraph lines into logical language paragraphs if separated,
+                # or stop when a German/French translation header starts.
+                en_parts: list[str] = []
+                for s in filtered:
+                    low = s.lower()
+                    if any(tok in low for tok in ("anordnung", "verfahren zur", "système", "procédé", "matériau", "füllstoff", "dispositif", "vorrichtung")):
+                        if en_parts:
+                            break
+                        continue
+                    en_parts.append(s)
+                candidate = _clean_inline_text(" ".join(en_parts or filtered))
+                if candidate and len(candidate) >= 3:
+                    return candidate
+        return None
+
+    def _extract_st9_inventors(self, text: str, *, extracted_title: str | None = None) -> list[str]:
+        """Extract inventors from US/EP/WO ST.9 (72)/(75)/(76) blocks (semicolons/bullets)."""
+        boundary = (
+            r"(?=\n\s*(?:\(\s*(?:21|22|30|43|45|51|52|56|57|58|60|63|71|73|74|81|84|85|86|87)\s*\)|\(\s*\*\s*\)"
+            r"|Assignee\b|Proprietor\b|Patentinhaber\b|Applicant\b|Related\s+U\.S\.|Primary\s+Examiner|Agent\b)|\Z)"
+        )
+        matched_st9_tag = False
+        m = re.search(
+            rf"(?:(\(\s*(?:72|75|76)\s*\))\s*)?(?:inventors?|erfinder)\s*[:\-]\s*(.+?){boundary}",
+            text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if m:
+            matched_st9_tag = bool(m.group(1))
+            region = m.group(2)
+        else:
+            m = re.search(
+                rf"(\(\s*(?:72|75|76)\s*\))\s*(.+?){boundary}",
+                text,
+                re.IGNORECASE | re.DOTALL,
+            )
+            if not m:
+                return []
+            matched_st9_tag = True
+            region = m.group(2)
+
+        # Plain comma-separated "Inventor(s): Name1, Name2" without ST.9 tag or
+        # semicolon/bullet/country/city cues belongs to the standard fallback splitter.
+        has_st9_cues = (
+            matched_st9_tag
+            or "•" in region
+            or ";" in region
+            or bool(re.search(r"\(\s*[A-Z]{2}\s*\)", region))
+            or bool(re.search(r"\b(?:both|all)\s+of\b", region, re.IGNORECASE))
+        )
+        if not has_st9_cues:
+            return []
+
+        # Clean hyphenated line-wraps (e.g. "PIER-\nPONT") and PyMuPDF/OCR column bleed
+        region = re.sub(r"([A-Za-zÀ-ÖØ-öø-ÿ])-\s*\n\s*([A-Za-zÀ-ÖØ-öø-ÿ])", r"\1\2", region)
+        title_ref = extracted_title if extracted_title is not None else self._extract_patent_title(text)
+        title_upper = re.sub(r"\s+", " ", (title_ref or "").upper()).strip()
+        title_words = {w for w in re.findall(r"[A-Za-z0-9]{2,}", title_upper)} if title_upper else set()
+
+        cleaned_lines: list[str] = []
+        for raw_line in region.splitlines():
+            s = raw_line.strip()
+            if not s:
+                continue
+            if re.match(
+                r"^(?:\d[\d,.]+\s*[AB]\d?\b|U\.S\.\s+PATENT|FOREIGN\s+PATENT|OTHER\s+PUB|Primary\s+Examiner"
+                r"|\(?\s*64\s*\)\s*Tit|\(\s*10\s*\)\s*International\s+Publication"
+                r"|WO\s*\d{4}/|/BLISHED\b|WIPO\b|\[?PCT\b|^\(?\d{2}\)?$)",
+                s,
+                re.I,
+            ):
+                continue
+            # Exclude 2-column OCR title bleed (pure heading lines matching the extracted patent title)
+            # without touching legitimate inventor lines carrying commas or "(CC)" country markers.
+            if title_words and "," not in s and not re.search(r"\(\s*[A-Z]{2}\s*\)", s):
+                s_upper = re.sub(r"\s+", " ", s.upper()).strip()
+                s_words = re.findall(r"[A-Za-z0-9]{2,}", s_upper)
+                if len(s_words) >= 2 and s.isupper() and (s_upper in title_upper or all(w in title_words for w in s_words)):
+                    continue
+            cleaned_lines.append(s)
+        joined = " ".join(cleaned_lines)
+
+        # Handle EP bullet list: "• Vogel, Karin 9487 Gamprin (LI) • Neubert, Roland..."
+        entries: list[str]
+        if "•" in joined:
+            entries = [part.strip() for part in joined.split("•") if part.strip()]
+        else:
+            # Strip trailing "both of Calif." / "all of ..." before semicolon/country-dot split
+            joined_clean = re.sub(r",?\s*\b(?:both|all)\s+of\s+[^;.]+", "", joined, flags=re.I)
+            # Split on semicolons OR WIPO PCT "(CC)." boundaries between inventors
+            entries = [part.strip() for part in re.split(r";|\(\s*[A-Z]{2}\s*\)\s*\.", joined_clean) if part.strip()]
+
+        _NAME_PARTICLES = {"de", "da", "do", "dos", "van", "von", "der", "den", "ten", "ter", "la", "le", "el", "al", "bin", "ibn", "di", "del", "della"}
+        _US_STATES = {"AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY", "DC"}
+
+        names: list[str] = []
+        seen: set[str] = set()
+        for entry in entries:
+            # Skip pure street/office address chunks (e.g. "3M Center, ...", "38 Sapir St., 4481000 ...")
+            entry_head = entry.split(",")[0].strip()
+            if re.match(r"^\s*\d", entry_head) or (
+                re.search(r"\b(?:Center|Centre|Post\s+Office|Box|Street|St\.?|Ave|Avenue|Road|Rd\.?|Blvd|Park|Building|University|Institute)\b", entry_head, re.I)
+            ):
+                continue
+            # Skip pure address/postal/country chunks left after OCR line wraps
+            e = re.sub(r"\(\s*[A-Z]{2}\s*\)", "", entry)
+            # Drop street/postal continuation prefixes like "Minnesota 55133-3427. JENNEN, Jay M."
+            m_addr_then_name = re.search(r"\b\d{4,6}(?:-\d{4})?\.?\s+([A-Z][A-Za-z'\-]+,\s+[A-Z][^,;.]+)", e)
+            if m_addr_then_name and (e.lstrip()[:1].islower() or re.match(r"^\d", e.strip())):
+                e = m_addr_then_name.group(1)
+            head = e.split(":")[0].strip()
+            parts = [p.strip() for p in head.split(",") if p.strip()]
+            if not parts:
+                continue
+            second_part = re.sub(r"\s+(?:[A-Z]{1,3}-)?\d{3,}.*$", "", parts[1]).strip() if len(parts) >= 2 else ""
+            if (
+                second_part
+                and re.fullmatch(r"[A-Za-zÀ-ÖØ-öø-ÿ.\-'\s]{1,40}", second_part)
+                and not re.search(r"\b(?:St|Ave|Rd|Center|Box|Dr|Street|Campus|University|Park|Way|Blvd)\b", second_part, re.I)
+                and second_part.strip().upper() not in _US_STATES
+            ):
+                # Distinguish "LAST, First" (ALL-CAPS surname, EP bullet, or single-word EP surname + capitalized given names)
+                is_single_surname = (
+                    len(parts[0].split()) == 1
+                    and matched_st9_tag
+                    and all(w[0].isupper() for w in second_part.split() if w)
+                    and len(second_part.split()) >= 2
+                )
+                if parts[0].isupper() or ("•" in joined and len(parts[0].split()) == 1) or is_single_surname:
+                    candidate = f"{second_part} {parts[0].title() if parts[0].isupper() else parts[0]}"
+                else:
+                    candidate = parts[0]
+            else:
+                candidate = parts[0]
+            # Strip trailing postal numbers / country brackets
+            candidate = re.sub(r"\b\d{4,}\b.*$", "", candidate).strip()
+            candidate = normalize_contributor_name(candidate)
+            toks = candidate.split()
+            # Reject obvious OCR-garbled non-name artifacts (e.g. "they SNSSR CA", "foe ond Gre op Ch")
+            is_garbled_ocr = (
+                not toks
+                or (toks[0][0].islower() and toks[0].lower() not in _NAME_PARTICLES)
+                or (len(toks) >= 2 and toks[-1] in _US_STATES and len(toks[-2]) >= 4 and toks[-2].isupper() and not re.search(r"[AEIOU]", toks[-2]))
+                or sum(1 for t in toks if len(t.rstrip(".")) <= 3 and t.islower()) >= 2
+            )
+            if not is_garbled_ocr and candidate != "UNKNOWN" and len(candidate) >= 3 and re.search(r"[A-Za-z]{2,}", candidate):
+                key = candidate.lower()
+                if key not in seen:
+                    seen.add(key)
+                    names.append(candidate)
+        return names
+
     def _extract_journal_inventors(
         self,
         text: str,
     ) -> list[str]:
         """Extract numbered inventor lists from patent journals.
 
-        Matches the WIPO ST.16 ``(72) Name of Inventor`` section found in
-        patent office journals, where each inventor is a numbered entry
-        (``1)Name ... 2)Name ...``) possibly followed by address lines.
-        Only the first (name) line of each entry is kept; the section ends
-        at the next numbered ``(NN)`` section marker. Returns [] when the
-        section is absent so plain ``Inventor(s):`` parsing can apply.
+        Handles clean embedded PDFs as well as scanned 2-column OCR where left-column
+        IPC codes/priority fields interleave with numbered inventor entries.
         """
 
         start_match = re.search(
-            r"\(72\)\s*name\s+of\s+inventors?\s*:?",
+            r"(?:\(\s*72\s*\)\s*)?name\s+of\s+inventors?(?:\s*\(s\))?\s*(?:\n\s*)?[:=\-]?",
             text,
             re.IGNORECASE,
         )
@@ -913,40 +1156,40 @@ class StructuredExtractionService:
 
         rest = text[start_match.end():]
 
-        end_match = re.search(
-            r"\(\d{2}\)|\babstract\s*:",
+        # Cut at Abstract / Rule 74 certificate granting clause first so interleaved
+        # left-column "(31)"/"(32)"/"(51)" lines don't truncate (72)!
+        abs_match = re.search(
+            r"(?:^|\n)\s*(?:\(\s*57\s*\)|[G5]7\)|\(\s*87\s*\)|\babstract\s*[:\-]|it\s+is\s+hereby\s+certified|çekf\.kr|vkfo\"dk)",
             rest,
             re.IGNORECASE,
         )
-
-        region = (
-            rest[: end_match.start()]
-            if end_match
-            else rest
-        )
+        region = rest[: abs_match.start()] if abs_match else rest
+        # Keep only English/ASCII portion if bilingual Hindi transliteration block follows on certificates
+        if re.search(r"\b1\.\s*[A-Za-z]", region) and "name of inventor" in text.lower():
+            # Split inline numbered entries like "1.Badekai Ramachandra Bhat 2.Shreeganesh Subraya Hegde"
+            m_hindi = re.search(r"\n[^\n]*(?:ds\s+fy|ds\s+mica|çekf|vuqnÙk)", region)
+            if m_hindi:
+                region = region[: m_hindi.start()]
 
         inventors: list[str] = []
-
-        for chunk in re.split(
-            r"(?m)^\s*\d+[.)]\s*",
-            region,
-        ):
-            for line in chunk.splitlines():
-                name = normalize_contributor_name(line)
-
+        for raw_line in region.splitlines():
+            # Support both separate numbered lines ("1)...") and inline Rule 74 numbering ("1.Name1 2.Name2")
+            inline_chunks = re.split(r"(?<=\S)\s+(?=\d+[.)]\s*[A-Za-z])", raw_line.strip())
+            for chunk in inline_chunks:
+                # Keep substring starting from numbered entry "\d+[.)]" even if left-column text precedes it
+                m_num = re.search(r"(?:^|\s|\|)(\d+[.)]\s*.+)$", chunk)
+                if not m_num:
+                    continue
+                item = m_num.group(1)
+                # Strip chained duplicate numbering like "1) Prof..." or "2)2. Dr..." -> name only
+                item = re.sub(r"^\d+[.)]\s*(?:\d+\s*[.)]\s*)?", "", item).strip()
+                name = normalize_contributor_name(item)
                 if name == "UNKNOWN":
                     continue
-
                 lowered = name.lower()
-
-                if lowered.startswith("address"):
+                if lowered in {"na", "n/a", "nil", "none"} or lowered.startswith("address") or "name of applicant" in lowered:
                     continue
-
-                if "name of applicant" in lowered:
-                    continue
-
                 inventors.append(name)
-                break
 
         unique: list[str] = []
         seen: set[str] = set()

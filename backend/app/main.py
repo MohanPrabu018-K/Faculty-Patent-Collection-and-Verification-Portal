@@ -107,7 +107,9 @@ def create_app() -> FastAPI:
                             app_settings.jwt_algorithm,
                         )
                         bearer_ok = bool(
-                            _payload and _payload.get("sub")
+                            _payload
+                            and _payload.get("sub")
+                            and _payload.get("token_type") != "refresh"
                         )
                     except Exception:
                         bearer_ok = False

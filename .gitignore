@@ -60,6 +60,8 @@ Thumbs.db
 # Project specific
 storage/
 /backend/storage/
+scratch/
+/scratch/
 
 # Session/review reports and run-books (local working docs, never source)
 /FINAL_*.md

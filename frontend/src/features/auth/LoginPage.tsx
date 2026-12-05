@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -11,6 +11,11 @@ type FormData = z.infer<typeof schema>;
 
 const forgotSchema = z.object({ email: z.string().email() });
 type ForgotFormData = z.infer<typeof forgotSchema>;
+
+const otpSchema = z.object({
+  otp: z.string().trim().regex(/^\d{6}$/, 'Verification code must be 6 digits'),
+});
+type OtpFormData = z.infer<typeof otpSchema>;
 
 const resetSchema = z.object({
   newPassword: z.string().min(6, 'Password must be at least 6 characters'),
@@ -36,20 +41,14 @@ function allowedFrom(from: unknown, role: string): string | null {
   return from;
 }
 
-type View = 'login' | 'forgot' | 'reset';
+type View = 'login' | 'forgot' | 'verify_otp' | 'reset';
 
-/** Shown when /reset is opened without a token: no manual token entry exists. */
-export const MISSING_RESET_LINK_MESSAGE =
-  'Your password reset link is missing or invalid. Please request a new password reset email.';
+/** Shown when /reset is opened directly without completing OTP verification. */
+export const MISSING_RESET_OTP_MESSAGE =
+  'Please request and verify a 6-digit verification code first to reset your password.';
 
 /**
- * Map login/forgot/reset failures to clean user-facing text.
- *
- * The backend keeps structured JSON internally ({error, message} or FastAPI
- * {detail: [...]} validation envelopes); the UI must never render those
- * wrappers. Known error codes map to friendly copy; any other
- * backend-provided human message passes through (backend messages never
- * contain tokens); otherwise a generic message is shown.
+ * Map login/forgot/OTP/reset failures to clean user-facing text.
  */
 export function friendlyAuthError(err: unknown, fallback: string): string {
   if (err instanceof Error) {
@@ -62,20 +61,17 @@ export function friendlyAuthError(err: unknown, fallback: string): string {
             ? String((parsed as Record<string, unknown>).message)
             : null;
         if (message) {
-          if (/invalid or expired reset token/i.test(message)) {
-            return 'Your reset link is invalid or has expired. Please request a new password reset email.';
+          if (/invalid or expired (verification code|reset token)/i.test(message)) {
+            return 'Your verification code is invalid or has expired. Please request a new code.';
           }
-          if (/too many attempts/i.test(message)) {
-            return 'Too many attempts. Please try again later.';
+          if (/too many attempts|please wait/i.test(message)) {
+            return message;
           }
-          // BUG 1: SMTP-unavailable must surface honestly, never as raw JSON
-          // and never as a fake "email sent" success.
           if (/password reset email is currently unavailable|email_unavailable/i.test(message)) {
             return 'Password reset email is currently unavailable. Please contact the administrator.';
           }
           return message;
         }
-        // FastAPI request-validation envelope: {detail: [{msg, ...}, ...]}.
         const detail = parsed && typeof parsed === 'object'
           ? (parsed as Record<string, unknown>).detail
           : null;
@@ -101,42 +97,52 @@ export function LoginPage() {
   const { login } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const [searchParams] = useSearchParams();
-  // Deep link from the emailed reset URL (/reset?token=…): the token is
-  // consumed automatically from the URL. There is intentionally NO manual
-  // token entry anywhere in the normal flow.
-  const initialToken = (searchParams.get('token') ?? '').trim();
   const [error, setError] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  // /reset always opens the reset view (with or without a token) so a bare
-  // /reset visit shows the missing-link message instead of the login form.
-  const [view, setView] = useState<View>(initialToken || location.pathname === '/reset' ? 'reset' : 'login');
+  const [view, setView] = useState<View>(location.pathname === '/reset' ? 'forgot' : 'login');
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetToken, setResetToken] = useState('');
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [resendingOtp, setResendingOtp] = useState(false);
   const [forgotSuccess, setForgotSuccess] = useState('');
   const [resetSuccess, setResetSuccess] = useState('');
   const { register, handleSubmit, formState: { errors, isSubmitting } } = useForm<FormData>({ resolver: zodResolver(schema) });
   const { register: registerForgot, handleSubmit: handleForgotSubmit, formState: { errors: forgotErrors, isSubmitting: forgotSubmitting } } = useForm<ForgotFormData>({ resolver: zodResolver(forgotSchema) });
-  const { register: registerReset, handleSubmit: handleResetSubmit, formState: { errors: resetErrors, isSubmitting: resetSubmitting } } = useForm<ResetFormData>({ resolver: zodResolver(resetSchema) });
+  const { register: registerOtp, handleSubmit: handleOtpSubmit, reset: resetOtpForm, formState: { errors: otpErrors, isSubmitting: otpSubmitting } } = useForm<OtpFormData>({ resolver: zodResolver(otpSchema) });
+  const { register: registerReset, handleSubmit: handleResetSubmit, reset: resetPasswordForm, formState: { errors: resetErrors, isSubmitting: resetSubmitting } } = useForm<ResetFormData>({ resolver: zodResolver(resetSchema) });
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldown]);
+
+  const clearRecoveryState = () => {
+    setError('');
+    setForgotSuccess('');
+    setResetEmail('');
+    setResetToken('');
+    setResendCooldown(0);
+    resetOtpForm();
+    resetPasswordForm();
+  };
 
   const onSubmit = async (data: FormData) => {
     setError('');
     try {
       const csrf = await api.csrf();
-      // login() already returns the fresh session (one /auth/me inside);
-      // do not fetch it a second time just for role routing.
       const me = await login(data.email, data.password, csrf.csrf_token);
       const from = (location.state as { from?: unknown } | null)?.from;
       navigate(allowedFrom(from, me.role) ?? homeForRole(me.role), { replace: true });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Login failed';
       if (message.includes('Invalid email or password')) {
-        // The backend deliberately returns this identical message whether the
-        // account is unknown or the password was wrong, so that login cannot
-        // be used to enumerate registered accounts (D-005).
         setError('Invalid email or password. Please try again.');
       } else if (message.includes('Account is deactivated')) {
         setError('Your account has been deactivated. Please contact an administrator.');
       } else {
-        // Never render raw backend JSON (e.g. FastAPI validation envelopes).
         setError(friendlyAuthError(err, 'Login failed. Please try again.'));
       }
     }
@@ -146,26 +152,70 @@ export function LoginPage() {
     setError('');
     setForgotSuccess('');
     try {
-      const result = await api.forgotPassword(data.email);
-      setForgotSuccess(result.message || 'If the email is registered, a password reset link has been sent.');
+      const normalized = data.email.trim();
+      const result = await api.forgotPassword(normalized);
+      setResetEmail(normalized);
+      setResetToken('');
+      resetOtpForm();
+      setForgotSuccess(result.message || 'If the email is registered, a 6-digit verification code has been sent.');
+      setResendCooldown(result.resend_after_seconds ?? 60);
+      setView('verify_otp');
     } catch (err) {
-      setError(friendlyAuthError(err, 'Failed to send reset link. Please try again later.'));
+      setError(friendlyAuthError(err, 'Failed to send verification code. Please try again later.'));
+    }
+  };
+
+  const onOtpSubmit = async (data: OtpFormData) => {
+    setError('');
+    if (!resetEmail) {
+      setView('forgot');
+      setError(MISSING_RESET_OTP_MESSAGE);
+      return;
+    }
+    try {
+      const result = await api.verifyResetOtp(resetEmail, data.otp.trim());
+      setResetToken(result.reset_token);
+      setView('reset');
+    } catch (err) {
+      setError(friendlyAuthError(err, 'Your verification code is invalid or has expired. Please request a new code.'));
+    }
+  };
+
+  const onResendOtp = async () => {
+    if (!resetEmail || resendCooldown > 0 || resendingOtp) return;
+    setError('');
+    setResendingOtp(true);
+    try {
+      const result = await api.forgotPassword(resetEmail);
+      setForgotSuccess(result.message || 'If the email is registered, a 6-digit verification code has been sent.');
+      setResendCooldown(result.resend_after_seconds ?? 60);
+      resetOtpForm();
+    } catch (err) {
+      setError(friendlyAuthError(err, 'Failed to resend verification code. Please try again later.'));
+    } finally {
+      setResendingOtp(false);
     }
   };
 
   const onResetSubmit = async (data: ResetFormData) => {
     setError('');
     setResetSuccess('');
-    if (!initialToken) {
-      setError(MISSING_RESET_LINK_MESSAGE);
+    if (!resetEmail || !resetToken) {
+      setError(MISSING_RESET_OTP_MESSAGE);
+      setView('forgot');
       return;
     }
     try {
-      const result = await api.resetPassword(initialToken, data.newPassword);
+      const result = await api.resetPassword(resetEmail, resetToken, data.newPassword);
       setResetSuccess(result.message || 'Password reset successfully. You can now log in.');
-      setTimeout(() => setView('login'), 3000);
+      setResetEmail('');
+      setResetToken('');
+      setResendCooldown(0);
+      resetOtpForm();
+      resetPasswordForm();
+      setView('login');
     } catch (err) {
-      setError(friendlyAuthError(err, 'Password reset failed. Please request a new password reset email.'));
+      setError(friendlyAuthError(err, 'Password reset failed. Please request a new verification code.'));
     }
   };
 
@@ -194,8 +244,9 @@ export function LoginPage() {
                 {errors.password && <small className="field-error">{errors.password.message}</small>}
               </div>
               {error && <div className="alert alert-error" role="alert" aria-live="polite">{error}</div>}
+              {resetSuccess && <div className="alert alert-success" role="status">{resetSuccess}</div>}
               <button className="btn btn-primary" disabled={isSubmitting}>{isSubmitting ? 'Signing in...' : 'Login'}</button>
-              <button type="button" className="btn btn-ghost" onClick={() => { setView('forgot'); setError(''); }}>
+              <button type="button" className="btn btn-ghost" onClick={() => { clearRecoveryState(); setResetSuccess(''); setView('forgot'); }}>
                 Forgot password?
               </button>
             </form>
@@ -204,7 +255,7 @@ export function LoginPage() {
         {view === 'forgot' && (
           <>
             <h1>Forgot Password</h1>
-            <p>Enter your registered email address and we&apos;ll send you a password reset link.</p>
+            <p>Enter your registered email address and we&apos;ll send you a 6-digit verification code.</p>
             <form onSubmit={handleForgotSubmit(onForgotSubmit)} className="stack">
               <div className="field">
                 <label htmlFor="forgot-email">Email</label>
@@ -212,9 +263,51 @@ export function LoginPage() {
                 {forgotErrors.email && <small className="field-error">{forgotErrors.email.message}</small>}
               </div>
               {error && <div className="alert alert-error" role="alert" aria-live="polite">{error}</div>}
+              <button className="btn btn-primary" disabled={forgotSubmitting}>{forgotSubmitting ? 'Sending...' : 'Send verification code'}</button>
+              <button type="button" className="btn btn-ghost" onClick={() => { clearRecoveryState(); setView('login'); }}>
+                Back to login
+              </button>
+            </form>
+          </>
+        )}
+        {view === 'verify_otp' && (
+          <>
+            <h1>Verify Code</h1>
+            <p>Enter the 6-digit verification code sent to <strong>{resetEmail}</strong> (expires in 5 minutes).</p>
+            <form onSubmit={handleOtpSubmit(onOtpSubmit)} className="stack">
               {forgotSuccess && <div className="alert alert-success" role="status">{forgotSuccess}</div>}
-              <button className="btn btn-primary" disabled={forgotSubmitting}>{forgotSubmitting ? 'Sending...' : 'Send reset link'}</button>
-              <button type="button" className="btn btn-ghost" onClick={() => { setView('login'); setError(''); setForgotSuccess(''); }}>
+              <div className="field">
+                <label htmlFor="reset-otp">Verification code</label>
+                <input
+                  {...registerOtp('otp')}
+                  id="reset-otp"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  placeholder="Enter 6-digit code"
+                  aria-label="Verification code"
+                />
+                {otpErrors.otp && <small className="field-error">{otpErrors.otp.message}</small>}
+              </div>
+              {error && <div className="alert alert-error" role="alert" aria-live="polite">{error}</div>}
+              <button className="btn btn-primary" disabled={otpSubmitting}>{otpSubmitting ? 'Verifying...' : 'Verify code'}</button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={resendCooldown > 0 || resendingOtp}
+                onClick={onResendOtp}
+              >
+                {resendingOtp
+                  ? 'Resending...'
+                  : resendCooldown > 0
+                    ? `Resend code in ${resendCooldown}s`
+                    : 'Resend code'}
+              </button>
+              <button type="button" className="btn btn-ghost" onClick={() => { setError(''); setForgotSuccess(''); setView('forgot'); }}>
+                Change email
+              </button>
+              <button type="button" className="btn btn-ghost" onClick={() => { clearRecoveryState(); setView('login'); }}>
                 Back to login
               </button>
             </form>
@@ -223,9 +316,9 @@ export function LoginPage() {
         {view === 'reset' && (
           <>
             <h1>Reset Password</h1>
-            {initialToken ? (
+            {resetEmail && resetToken ? (
               <>
-                <p>Enter a new password for your account.</p>
+                <p>Enter a new password for <strong>{resetEmail}</strong>.</p>
                 <form onSubmit={handleResetSubmit(onResetSubmit)} className="stack">
                   <div className="field">
                     <label htmlFor="new-password">New Password</label>
@@ -240,19 +333,19 @@ export function LoginPage() {
                   {error && <div className="alert alert-error" role="alert" aria-live="polite">{error}</div>}
                   {resetSuccess && <div className="alert alert-success" role="status">{resetSuccess}</div>}
                   <button className="btn btn-primary" disabled={resetSubmitting}>{resetSubmitting ? 'Resetting...' : 'Reset password'}</button>
-                  <button type="button" className="btn btn-ghost" onClick={() => { setView('login'); setError(''); setResetSuccess(''); }}>
+                  <button type="button" className="btn btn-ghost" onClick={() => { clearRecoveryState(); setView('login'); }}>
                     Back to login
                   </button>
                 </form>
               </>
             ) : (
               <>
-                <div className="alert alert-error" role="alert">{MISSING_RESET_LINK_MESSAGE}</div>
+                <div className="alert alert-error" role="alert">{MISSING_RESET_OTP_MESSAGE}</div>
                 <div className="stack" style={{ marginTop: 12 }}>
-                  <button type="button" className="btn btn-primary" onClick={() => { setView('forgot'); setError(''); }}>
-                    Request a new password reset email
+                  <button type="button" className="btn btn-primary" onClick={() => { clearRecoveryState(); setView('forgot'); }}>
+                    Request verification code
                   </button>
-                  <button type="button" className="btn btn-ghost" onClick={() => { setView('login'); setError(''); }}>
+                  <button type="button" className="btn btn-ghost" onClick={() => { clearRecoveryState(); setView('login'); }}>
                     Back to login
                   </button>
                 </div>

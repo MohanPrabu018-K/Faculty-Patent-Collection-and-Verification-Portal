@@ -67,7 +67,9 @@ describe('AdminRecordsPage export flow', () => {
     apiStubs.createExport.mockResolvedValue({ job_id: 'job-1', format: 'excel', status: 'completed', created_at: 'x' });
     renderPage();
     await screen.findByText(/IP Records/);
-    await user.selectOptions(screen.getByLabelText('Export format'), 'excel');
+    const select = screen.getByLabelText('Export format') as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(['pdf', 'excel']);
+    await user.selectOptions(select, 'excel');
     await user.click(screen.getByRole('button', { name: 'Export EXCEL' }));
     await waitFor(() => expect(apiStubs.createExport).toHaveBeenCalledTimes(1));
     expect(apiStubs.createExport.mock.calls[0]?.[0]).toBe('excel');
@@ -79,16 +81,17 @@ describe('AdminRecordsPage export flow', () => {
 
   it('deselected fields are excluded from the export request', async () => {
     const user = userEvent.setup();
-    apiStubs.createExport.mockResolvedValue({ job_id: 'job-2', format: 'csv', status: 'completed', created_at: 'x' });
+    apiStubs.createExport.mockResolvedValue({ job_id: 'job-2', format: 'pdf', status: 'completed', created_at: 'x' });
     renderPage();
     await screen.findByText(/IP Records/);
     await user.click(screen.getByRole('button', { name: /Select Fields/ }));
-    await user.click(screen.getByLabelText('grant date'));
-    await user.click(screen.getByRole('button', { name: 'Export CSV' }));
+    await user.click(screen.getByLabelText('Grant Date'));
+    await user.click(screen.getByRole('button', { name: 'Export PDF' }));
     await waitFor(() => expect(apiStubs.createExport).toHaveBeenCalledTimes(1));
     const [, , fields] = apiStubs.createExport.mock.calls[0] as [string, unknown, string[]];
     expect(fields).not.toContain('grant_date');
     expect(fields).toContain('title');
+    expect(fields).toContain('authors');
   });
 
   it('refuses to export with zero fields selected', async () => {
@@ -97,7 +100,7 @@ describe('AdminRecordsPage export flow', () => {
     await screen.findByText(/IP Records/);
     await user.click(screen.getByRole('button', { name: /Select Fields/ }));
     await user.click(screen.getByRole('button', { name: 'Clear All' }));
-    await user.click(screen.getByRole('button', { name: 'Export CSV' }));
+    await user.click(screen.getByRole('button', { name: 'Export PDF' }));
     await waitFor(() => expect(notifyMock).toHaveBeenCalledWith('error', expect.stringContaining('at least one field')));
     expect(apiStubs.createExport).not.toHaveBeenCalled();
   });
@@ -107,20 +110,20 @@ describe('AdminRecordsPage export flow', () => {
     apiStubs.createExport.mockRejectedValue(new Error('Export failed (500): boom'));
     renderPage();
     await screen.findByText(/IP Records/);
-    await user.click(screen.getByRole('button', { name: 'Export CSV' }));
+    await user.click(screen.getByRole('button', { name: 'Export PDF' }));
     await waitFor(() => expect(notifyMock).toHaveBeenCalledWith('error', expect.stringContaining('boom')));
   });
 
   it('surfaces download failures instead of failing silently', async () => {
     const user = userEvent.setup();
-    apiStubs.createExport.mockResolvedValue({ job_id: 'job-3', format: 'csv', status: 'completed', created_at: 'x' });
+    apiStubs.createExport.mockResolvedValue({ job_id: 'job-3', format: 'pdf', status: 'completed', created_at: 'x' });
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => ({ ok: false, status: 403, text: async () => 'forbidden' })),
     );
     renderPage();
     await screen.findByText(/IP Records/);
-    await user.click(screen.getByRole('button', { name: 'Export CSV' }));
+    await user.click(screen.getByRole('button', { name: 'Export PDF' }));
     await waitFor(() => expect(notifyMock).toHaveBeenCalledWith('error', expect.stringContaining('403')));
   });
 });

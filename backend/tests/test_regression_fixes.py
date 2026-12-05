@@ -73,29 +73,7 @@ def _sample_records():
     ]
 
 
-# --- W2: export renderers ---------------------------------------------------
-
-def test_csv_renderer_outputs_csv_bytes():
-    data = er.render_csv(_sample_records())
-    text = data.decode("utf-8")
-    header = text.splitlines()[0]
-    assert "id" in header
-    assert "patent_number" in header
-    assert "title" in header
-    assert "grant_date" in header
-    assert "verification_status" in header
-    assert "435272-001" in text
-
-
-def test_json_renderer_outputs_json_document():
-    data = er.render_json(_sample_records())
-    payload = json.loads(data.decode("utf-8"))
-    assert payload["record_count"] == 2
-    assert payload["records"][0]["design_number"] == "435272-001"
-    assert "id" in payload["records"][0]
-    assert "grant_date" in payload["records"][0]
-    assert "verification_status" in payload["records"][0]
-
+# --- W2: standardized PDF & Excel export renderers ----------------------------
 
 def test_xlsx_renderer_outputs_real_xlsx_zip():
     data = er.render_xlsx(_sample_records())
@@ -104,18 +82,28 @@ def test_xlsx_renderer_outputs_real_xlsx_zip():
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         names = zf.namelist()
         assert "xl/worksheets/sheet1.xml" in names
+        assert "xl/styles.xml" in names
         assert "[Content_Types].xml" in names
         sheet = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
         assert "435272-001" in sheet
-        assert "<t>id</t>" in sheet  # header row present (first field name)
+        assert "<t>S.No</t>" in sheet
+        assert "<t>Patent Title</t>" in sheet
+        assert "<t>Authors Name &amp; Department</t>" in sheet
 
 
 def test_pdf_renderer_outputs_real_pdf():
     data = er.render_pdf(_sample_records())
     assert data.startswith(b"%PDF-")
     assert b"startxref" in data
-    assert b"/Type /Page" in data
-    assert b"435272-001" in data
+    assert b"/Type/Page" in data or b"/Type /Page" in data
+    import fitz
+    doc = fitz.open(stream=data, filetype="pdf")
+    try:
+        txt = doc[0].get_text()
+        assert "435272-001" in txt
+        assert "Patent Title" in txt
+    finally:
+        doc.close()
 
 
 # --- W2: exports API end-to-end ---------------------------------------------
@@ -123,8 +111,6 @@ def test_pdf_renderer_outputs_real_pdf():
 @pytest.mark.parametrize(
     "fmt, magic, check",
     [
-        ("csv", b"id,ip_type", lambda d: True),
-        ("json", b"{", lambda d: json.loads(d.decode("utf-8"))["record_count"] >= 0),
         ("excel", b"PK", lambda d: "xl/worksheets/sheet1.xml" in zipfile.ZipFile(io.BytesIO(d)).namelist()),
         ("pdf", b"%PDF-", lambda d: b"startxref" in d),
     ],
@@ -140,9 +126,16 @@ def test_export_api_returns_expected_content_type_and_bytes(fmt, magic, check):
     assert check(dl.content)
 
 
+@pytest.mark.parametrize("legacy_fmt", ["csv", "json", "docx", "txt"])
+def test_export_api_rejects_unsupported_legacy_formats(legacy_fmt):
+    c = _csrf_client()
+    r = c.post(f"/api/v1/exports/?format={legacy_fmt}", headers={**ADMIN, **CSRF}, json={})
+    assert r.status_code == 422
+
+
 def test_export_faculty_cannot_download_admin_export():
     c = _csrf_client()
-    r = c.post("/api/v1/exports/?format=json", headers={**ADMIN, **CSRF}, json={})
+    r = c.post("/api/v1/exports/?format=pdf", headers={**ADMIN, **CSRF}, json={})
     job_id = r.json()["job_id"]
     assert c.get(f"/api/v1/exports/{job_id}/download", headers=FAC_A).status_code == 403
 

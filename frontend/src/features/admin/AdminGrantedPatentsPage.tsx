@@ -24,7 +24,7 @@ export function AdminGrantedPatentsPage() {
   const debouncedSearch = useDebounce(search, 400);
   const [verification, setVerification] = useState('');
   const [exporting, setExporting] = useState(false);
-  const [exportFormat, setExportFormat] = useState<'csv' | 'excel' | 'pdf' | 'docx' | 'txt'>('csv');
+  const [exportFormat, setExportFormat] = useState<'pdf' | 'excel'>('pdf');
   const [grantConfirmId, setGrantConfirmId] = useState<string | null>(null);
 
   const grantMut = useMutation({
@@ -47,9 +47,9 @@ export function AdminGrantedPatentsPage() {
       // verification_status column is a PG enum without GRANTED).
       if (verification === 'GRANTED') filters.workflow_state = 'GRANTED';
       else if (verification) filters.verification_status = verification;
-      const job = await api.createExport(exportFormat as any, filters);
-      const extMap: Record<string, string> = { csv: 'csv', excel: 'xlsx', pdf: 'pdf', docx: 'docx', txt: 'txt' };
-      await downloadFile(api.exportDownloadUrl(job.job_id), `granted-ip-${job.job_id}.${extMap[exportFormat] ?? exportFormat}`);
+      const job = await api.createExport(exportFormat, filters);
+      const extMap: Record<string, string> = { excel: 'xlsx', pdf: 'pdf' };
+      await downloadFile(api.exportDownloadUrl(job.job_id), `granted-ip-${job.job_id}.${extMap[exportFormat] ?? 'pdf'}`);
       notify('success', `${exportFormat.toUpperCase()} export downloaded`);
     } catch (e) {
       notify('error', e instanceof Error ? e.message : 'Export failed');
@@ -83,12 +83,9 @@ export function AdminGrantedPatentsPage() {
       subtitle={`${data?.total ?? 0} IP records (patents and design registrations). OCR extracts titles, inventors, dates and numbers automatically.`}
       actions={
         <>
-          <select className="toolbar-input" value={exportFormat} onChange={(e) => setExportFormat(e.target.value as any)} aria-label="Export format" style={{ width: 110 }}>
-            <option value="csv">CSV</option>
-            <option value="excel">Excel</option>
+          <select className="toolbar-input" value={exportFormat} onChange={(e) => setExportFormat(e.target.value as 'pdf' | 'excel')} aria-label="Export format" style={{ width: 120 }}>
             <option value="pdf">PDF</option>
-            <option value="docx">Word</option>
-            <option value="txt">Text</option>
+            <option value="excel">Excel (.xlsx)</option>
           </select>
           <button className="btn btn-sm btn-secondary" disabled={exporting} onClick={runExport}>{exporting ? 'Exporting…' : `Export ${exportFormat.toUpperCase()}`}</button>
           <button className="btn btn-sm btn-primary" onClick={() => navigate('/admin/patent-upload')}>Add IP record</button>

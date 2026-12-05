@@ -237,18 +237,33 @@ def perform_ocr(image_bytes: bytes) -> dict:
     }
 
 
-def _load_pdf_text(path: Path) -> tuple[list[str], bool]:
+def _load_pdf_text_with_error(path: Path) -> tuple[list[str], bool, str | None]:
     fitz = _safe_import("fitz")
     if fitz is None:
-        return [], False
+        return [], False, "PyMuPDF (fitz) unavailable"
     pages: list[str] = []
-    doc = fitz.open(path)
     try:
+        doc = fitz.open(path)
+    except Exception as exc:
+        logger.warning("pdf_open_failed", path=str(path), error=str(exc))
+        return [], False, f"Unreadable or corrupt PDF: {exc}"
+    try:
+        if getattr(doc, "needs_pass", False):
+            return [], False, "PDF is password-protected and cannot be processed automatically"
         for page in doc:
             pages.append((page.get_text("text") or "").strip())
+    except Exception as exc:
+        logger.warning("pdf_text_extract_failed", path=str(path), error=str(exc))
+        return [], False, f"PDF text extraction failed: {exc}"
     finally:
         doc.close()
     has_text = any(page.strip() for page in pages)
+    return pages, has_text, None
+
+
+def _load_pdf_text(path: Path) -> tuple[list[str], bool]:
+    """Load embedded text pages from a PDF (backward-compatible 2-tuple contract)."""
+    pages, has_text, _ = _load_pdf_text_with_error(path)
     return pages, has_text
 
 
@@ -666,21 +681,23 @@ def _ocr_image_bytes(image_bytes: bytes, page_number: int = 1) -> OCRPageResult:
     PaddleOCR (optional) → Tesseract (local, always available when installed)
     → OCR.Space (optional emergency fallback, disabled via
     OCRSPACE_FALLBACK_ENABLED=false or by leaving OCRSPACE_API_KEY empty).
-
-    Local/open-source engines are always tried first. The external provider is
-    only consulted when every local engine fails to produce text *and* it is
-    explicitly enabled — it is never required for normal operation.
     """
     local_warnings: list[str] = []
-    # Try deterministic preprocessing variants before falling back to external OCR.Space
+    # Try raw image first to avoid generating expensive OpenCV/PIL variant PNGs
+    # when direct local OCR already extracts text cleanly.
+    for idx, engine in enumerate((_ocr_with_paddle, _ocr_with_tesseract)):
+        result = engine(image_bytes, page_number)
+        local_warnings.extend(result.warnings)
+        if result.text.strip():
+            return result
+
     variants = _ocr_preprocess_variants(image_bytes)
-    for idx, variant in enumerate(variants):
+    for idx, variant in enumerate(variants[1:], start=1):
         for engine in (_ocr_with_paddle, _ocr_with_tesseract):
             result = engine(variant, page_number)
             local_warnings.extend(result.warnings)
             if result.text.strip():
-                if idx > 0:
-                    result.warnings = list(result.warnings) + [f"OCR succeeded on preprocessed variant {idx}"]
+                result.warnings = list(result.warnings) + [f"OCR succeeded on preprocessed variant {idx}"]
                 return result
 
     skip_reason: str | None = None
@@ -737,6 +754,44 @@ def process_document(file_bytes: bytes, filename: str | None = None) -> Document
     return result
 
 
+def _should_ocr_override_cover_page(pdf_path: Path, page1_text: str) -> bool:
+    """Detect scanned image-wrapped PDFs whose embedded cover OCR layer has objective corruption."""
+    if not page1_text or len(page1_text.strip()) < 40:
+        return False
+    # Objective corruption signals in third-party OCR layers over scanned certificates:
+    # blended date/number glyphs (e.g. '26t02t2024', "5'15033") rather than normal reading order.
+    has_corrupt_tokens = bool(
+        re.search(r"\b\d{1,2}[tIl]\d{1,2}[tIl]\d{2,4}\b", page1_text)
+        or re.search(r"\b\d+'+\d{3,}\b", page1_text)
+    )
+    if not has_corrupt_tokens:
+        return False
+
+    fitz = _safe_import("fitz")
+    if fitz is None:
+        return False
+    try:
+        doc = fitz.open(pdf_path)
+        try:
+            if doc.page_count == 0:
+                return False
+            pg = doc[0]
+            fonts = pg.get_fonts()
+            imgs = pg.get_images(full=True)
+            if not imgs or len(fonts) > 2:
+                return False
+            area = max(pg.rect.width * pg.rect.height, 1.0)
+            for img in imgs:
+                for r in pg.get_image_rects(img[0]):
+                    if (r.width * r.height) / area >= 0.85:
+                        return True
+        finally:
+            doc.close()
+    except Exception:
+        return False
+    return False
+
+
 def _process_document_uncached(file_bytes: bytes, filename: str | None = None) -> DocumentProcessingResult:
     suffix = (Path(filename).suffix.lower() if filename else "").lower()
     is_pdf = suffix == ".pdf" or file_bytes.startswith(b"%PDF")
@@ -768,28 +823,86 @@ def _process_document_uncached(file_bytes: bytes, filename: str | None = None) -
         with tempfile.TemporaryDirectory() as tmpdir:
             pdf_path = Path(tmpdir) / (filename or "input.pdf")
             pdf_path.write_bytes(file_bytes)
-            page_texts, has_text_layer = _load_pdf_text(pdf_path)
+            page_texts, has_text_layer, pdf_error = _load_pdf_text_with_error(pdf_path)
+            if pdf_error:
+                warnings.append(pdf_error)
+                return DocumentProcessingResult(
+                    success=False,
+                    is_pdf=True,
+                    has_text_layer=False,
+                    ocr=OCRResult(success=False, text="", pages=[], confidence=0.0, source="none", warnings=[pdf_error], evidence=[]),
+                    qr=QRResult(success=False, qr_data=[], source="unavailable", warnings=[pdf_error], evidence=[]),
+                    warnings=warnings,
+                )
             if has_text_layer:
                 pages: list[OCRPageResult] = [
                     OCRPageResult(page_number=i + 1, text=text, confidence=1.0 if text.strip() else 0.0, source="embedded_text")
                     for i, text in enumerate(page_texts)
                 ]
+                if page_texts and _should_ocr_override_cover_page(pdf_path, page_texts[0]):
+                    try:
+                        cdoc = fitz.open(pdf_path)
+                        try:
+                            cpix = cdoc[0].get_pixmap(matrix=fitz.Matrix(250 / 72.0, 250 / 72.0), alpha=False)
+                            cover_ocr = _ocr_image_bytes(cpix.tobytes("png"), page_number=1)
+                        finally:
+                            cdoc.close()
+                        if cover_ocr.text and len(cover_ocr.text.strip()) >= 40:
+                            pages[0] = cover_ocr
+                            warnings.append(
+                                "Cover page embedded OCR text showed corruption indicators; local Tesseract cover OCR used"
+                            )
+                    except Exception:
+                        pass
                 text = "\n\n".join([page.text for page in pages if page.text]).strip()
                 evidence.extend({"page": page.page_number, "source": page.source, "confidence": page.confidence} for page in pages if page.text)
+                top_source = pages[0].source if pages else "embedded_text"
                 return DocumentProcessingResult(
                     success=bool(text),
                     is_pdf=True,
                     has_text_layer=True,
-                    ocr=OCRResult(success=bool(text), text=text, pages=pages, confidence=1.0 if text else 0.0, source="embedded_text", evidence=list(evidence), warnings=[]),
+                    ocr=OCRResult(success=bool(text), text=text, pages=pages, confidence=1.0 if text else 0.0, source=top_source, evidence=list(evidence), warnings=[]),
                     qr=decode_qr_payloads(file_bytes, filename=filename),
                     warnings=warnings,
                 )
 
-            doc = fitz.open(pdf_path)
+            try:
+                doc = fitz.open(pdf_path)
+            except Exception as exc:
+                err_msg = f"Unreadable or corrupt PDF: {exc}"
+                warnings.append(err_msg)
+                return DocumentProcessingResult(
+                    success=False,
+                    is_pdf=True,
+                    has_text_layer=False,
+                    ocr=OCRResult(success=False, text="", pages=[], confidence=0.0, source="none", warnings=[err_msg], evidence=[]),
+                    qr=QRResult(success=False, qr_data=[], source="unavailable", warnings=[err_msg], evidence=[]),
+                    warnings=warnings,
+                )
             pages: list[OCRPageResult] = []
             try:
+                if getattr(doc, "needs_pass", False):
+                    err_msg = "PDF is password-protected and cannot be processed automatically"
+                    warnings.append(err_msg)
+                    return DocumentProcessingResult(
+                        success=False,
+                        is_pdf=True,
+                        has_text_layer=False,
+                        ocr=OCRResult(success=False, text="", pages=[], confidence=0.0, source="none", warnings=[err_msg], evidence=[]),
+                        qr=QRResult(success=False, qr_data=[], source="unavailable", warnings=[err_msg], evidence=[]),
+                        warnings=warnings,
+                    )
+                max_ocr_pages = 8
                 for index, page in enumerate(doc, start=1):
-                    pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+                    if index > max_ocr_pages:
+                        warnings.append(
+                            f"Large scanned PDF ({doc.page_count} pages) capped at first {max_ocr_pages} pages for bibliographic OCR"
+                        )
+                        break
+                    # Cover page rendered at ~250 DPI for crisp INID headers, digits & small names;
+                    # remaining bibliographic pages rendered at 144 DPI for speed.
+                    scale = (250.0 / 72.0) if index == 1 else 2.0
+                    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
                     img_bytes = pix.tobytes("png")
                     page_result = _ocr_image_bytes(img_bytes, page_number=index)
                     pages.append(page_result)
@@ -855,7 +968,12 @@ def _decode_qr_payloads_uncached(file_bytes: bytes, filename: str | None = None)
                 pdf_path.write_bytes(file_bytes)
                 doc = fitz.open(pdf_path)
                 try:
+                    # Patent QR codes / cover barcodes reside on front certificate/cover pages.
+                    # Scanning up to the first 3 pages preserves multi-page certificate behavior
+                    # while avoiding 40-100s stalls on 30-300+ page drawing/specification PDFs.
                     for page_index, page in enumerate(doc, start=1):
+                        if page_index > 3:
+                            break
                         pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
                         image_sources.append((f"pdf_page_{page_index}", pil.open(io.BytesIO(pix.tobytes("png")))))
                 finally:

@@ -460,8 +460,6 @@ async def create_faculty(request: Request, current_user: dict[str, Any] = Depend
     try:
         await db.commit()
     except IntegrityError as exc:
-        # Concurrent-create race: both requests passed the app-level check,
-        # the partial unique index rejected one. Report the same clean 409.
         await db.rollback()
         if _is_active_hod_clash(exc):
             raise PortalError(
@@ -469,7 +467,11 @@ async def create_faculty(request: Request, current_user: dict[str, Any] = Depend
                 error_code="ACTIVE_HOD_EXISTS",
                 status_code=409,
             ) from exc
-        raise
+        raise PortalError(
+            message="Faculty with this email or faculty ID already exists",
+            error_code="VALIDATION_ERROR",
+            status_code=409,
+        ) from exc
     await db.refresh(user)
     log_audit(actor=current_user.get("id"), action="FACULTY_CREATED", target_type="user", target_id=user.id, status="success", after={"email": user.email, "faculty_id": user.faculty_id})
     response_payload: dict[str, Any] = {"id": user.id, "email": user.email, "faculty_id": user.faculty_id, "message": "Faculty created"}
@@ -557,7 +559,11 @@ async def update_faculty(faculty_id: str, request: Request, current_user: dict[s
                 error_code="ACTIVE_HOD_EXISTS",
                 status_code=409,
             ) from exc
-        raise
+        raise PortalError(
+            message="Faculty with this email or faculty ID already exists",
+            error_code="VALIDATION_ERROR",
+            status_code=409,
+        ) from exc
     log_audit(actor=current_user.get("id"), action="FACULTY_UPDATED", target_type="user", target_id=user.id, status="success", before=before, after={"full_name": user.full_name, "department_id": user.department_id, "designation_id": user.designation_id, "is_active": user.is_active, "role": user.role})
     return {"id": user.id, "message": "Faculty updated", "before": before}
 
@@ -663,7 +669,11 @@ async def activate_faculty(faculty_id: str, current_user: dict[str, Any] = Depen
                 error_code="ACTIVE_HOD_EXISTS",
                 status_code=409,
             ) from exc
-        raise
+        raise PortalError(
+            message="Unable to activate faculty due to a constraint conflict",
+            error_code="VALIDATION_ERROR",
+            status_code=409,
+        ) from exc
     log_audit(actor=current_user.get("id"), action="FACULTY_ACTIVATED", target_type="user", target_id=faculty_id, status="success")
     return {"id": faculty_id, "status": "active"}
 
@@ -708,7 +718,11 @@ async def create_department(request: Request, current_user: dict[str, Any] = Dep
     body = await request.json()
     dept = Department(id=str(uuid.uuid4()), name=body["name"], code=body.get("code"), is_active=body.get("is_active", True))
     db.add(dept)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise PortalError(message="Department with this name or code already exists", error_code="VALIDATION_ERROR", status_code=409) from exc
     return {"id": dept.id, "name": dept.name}
 
 
@@ -722,14 +736,22 @@ async def update_department(dept_id: str, request: Request, current_user: dict[s
     for field in ("name", "code", "is_active"):
         if field in body:
             setattr(dept, field, body[field])
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise PortalError(message="Department with this name or code already exists", error_code="VALIDATION_ERROR", status_code=409) from exc
     return {"id": dept.id, "name": dept.name}
 
 
 @router.delete("/departments/{dept_id}", status_code=status.HTTP_200_OK)
 async def delete_department(dept_id: str, current_user: dict[str, Any] = Depends(get_current_user), db: AsyncSession = Depends(get_async_session)) -> dict[str, Any]:
-    await db.execute(delete(Department).where(Department.id == dept_id))
-    await db.commit()
+    try:
+        await db.execute(delete(Department).where(Department.id == dept_id))
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise PortalError(message="Cannot delete department while faculty or records reference it", error_code="VALIDATION_ERROR", status_code=409) from exc
     return {"id": dept_id, "deleted": True}
 
 
@@ -746,7 +768,11 @@ async def create_designation(request: Request, current_user: dict[str, Any] = De
     body = await request.json()
     desg = Designation(id=str(uuid.uuid4()), title=body["title"], level=body.get("level"), is_active=body.get("is_active", True))
     db.add(desg)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise PortalError(message="Designation with this title already exists", error_code="VALIDATION_ERROR", status_code=409) from exc
     return {"id": desg.id, "title": desg.title}
 
 
@@ -760,14 +786,22 @@ async def update_designation(desg_id: str, request: Request, current_user: dict[
     for field in ("title", "level", "is_active"):
         if field in body:
             setattr(desg, field, body[field])
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise PortalError(message="Designation with this title already exists", error_code="VALIDATION_ERROR", status_code=409) from exc
     return {"id": desg.id, "title": desg.title}
 
 
 @router.delete("/designations/{desg_id}", status_code=status.HTTP_200_OK)
 async def delete_designation(desg_id: str, current_user: dict[str, Any] = Depends(get_current_user), db: AsyncSession = Depends(get_async_session)) -> dict[str, Any]:
-    await db.execute(delete(Designation).where(Designation.id == desg_id))
-    await db.commit()
+    try:
+        await db.execute(delete(Designation).where(Designation.id == desg_id))
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise PortalError(message="Cannot delete designation while faculty users reference it", error_code="VALIDATION_ERROR", status_code=409) from exc
     return {"id": desg_id, "deleted": True}
 
 
@@ -785,8 +819,8 @@ async def admin_settings(current_user: dict[str, Any] = Depends(get_current_user
         upload_settings,
         verification_settings,
     )
-    from app.core.config import smtp_settings as _smtp_settings
-    from app.services.transactional_email import active_email_provider as _active_email_provider
+    from app.core.config import resend_settings as _resend_settings
+    from app.services.transactional_email import active_password_reset_provider as _active_reset_provider
     from app.services.ocr_pipeline import _resolve_tesseract_cmd
 
     tesseract_path = _resolve_tesseract_cmd()
@@ -827,12 +861,15 @@ async def admin_settings(current_user: dict[str, Any] = Depends(get_current_user
             "manual_fallback": "ENABLED",
         },
         "email": {
-            # Item 1: operability indicator only — never secrets. Lets an
-            # admin verify whether password-reset delivery can work. Brevo
-            # (transactional API) counts as configured; SMTP is the fallback.
-            "status": "CONFIGURED" if _active_email_provider() is not None else "DISABLED",
-            "provider": _active_email_provider(),
-            "reset_token_expiry_hours": getattr(_smtp_settings, "reset_token_expiry_hours", 1),
+            # Item 1: operability indicator only — never secrets. Reflects
+            # Resend configuration exclusively for password-reset OTP delivery.
+            "status": "CONFIGURED" if _active_reset_provider() == "resend" else "DISABLED",
+            "provider": _active_reset_provider(),
+            "sender_name": getattr(_resend_settings, "resend_sender_name", "Faculty Patent Portal"),
+            "sender_email": getattr(_resend_settings, "resend_sender_email", "") if _active_reset_provider() == "resend" else None,
+            "otp_expiry_minutes": getattr(_resend_settings, "otp_expiry_minutes", 5),
+            "otp_max_attempts": getattr(_resend_settings, "otp_max_attempts", 5),
+            "otp_resend_cooldown_seconds": getattr(_resend_settings, "otp_resend_cooldown_seconds", 60),
         },
         "uploads": {
             "allowed_extensions": list(getattr(upload_settings, "allowed_extensions", [])),
@@ -1012,6 +1049,37 @@ async def admin_get_ip_record(record_id: str, current_user: dict[str, Any] = Dep
     if record.department_id:
         dept = (await db.execute(select(Department).where(Department.id == record.department_id))).scalar_one_or_none()
         row["department_name"] = dept.name if dept else None
+    contributors_q = (
+        await db.execute(
+            select(IpContributor)
+            .where(IpContributor.ip_record_id == record.id)
+            .order_by(IpContributor.contributor_order.asc(), IpContributor.author_position.asc())
+        )
+    ).scalars().all()
+    contrib_uids = {c.user_id for c in contributors_q if c.user_id and not c.is_external}
+    contrib_depts: dict[str, str | None] = {}
+    if contrib_uids:
+        for uid, dname in (
+            await db.execute(
+                select(User.id, Department.name)
+                .outerjoin(Department, Department.id == User.department_id)
+                .where(User.id.in_(contrib_uids))
+            )
+        ).all():
+            contrib_depts[uid] = dname
+    row["contributors"] = [
+        {
+            "id": c.id,
+            "name": c.name,
+            "user_id": c.user_id,
+            "contributor_type": c.contributor_type,
+            "match_status": c.match_status,
+            "is_external": bool(c.is_external),
+            "department": None if c.is_external else (contrib_depts.get(c.user_id) if c.user_id else None),
+            "author_position": c.author_position,
+        }
+        for c in contributors_q
+    ]
     return row
 
 
@@ -1022,19 +1090,31 @@ async def admin_update_ip_record(record_id: str, request: Request, current_user:
     record = result.scalar_one_or_none()
     if not record:
         raise NotFoundError("IP record", record_id)
+    if (record.workflow_state or "") == "GRANTED":
+        raise PortalError(
+            message="Granted records are final and cannot be edited",
+            error_code="RECORD_TERMINAL",
+            status_code=409,
+        )
     before = {"title": record.title, "verification_status": record.verification_status, "processing_status": record.processing_status, "department_id": record.department_id, "designation_id": record.designation_id, "is_archived": record.is_archived}
+    changed: list[str] = []
     for field in ("title", "verification_status", "processing_status", "department_id", "designation_id", "is_archived"):
-        if field in body and body[field] is not None:
+        if field in body and (body[field] is not None or field == "designation_id"):
             setattr(record, field, body[field])
+            changed.append(field)
     await db.commit()
+    if "is_archived" in body and body["is_archived"] is not None:
+        audit_action = "IP_RECORD_ARCHIVED" if record.is_archived else "IP_RECORD_UNARCHIVED"
+    else:
+        audit_action = "IP_RECORD_UPDATED"
     log_audit(
         actor=current_user.get("id"),
-        action="IP_RECORD_ARCHIVED" if record.is_archived else "IP_RECORD_UNARCHIVED",
+        action=audit_action,
         target_type="ip_record",
         target_id=record.id,
         status="success",
         before=before,
-        after={"is_archived": record.is_archived},
+        after={field: getattr(record, field) for field in changed} or {"is_archived": record.is_archived},
     )
     return {"id": record.id, "message": "IP record updated", "is_archived": record.is_archived}
 
@@ -1140,19 +1220,34 @@ async def admin_grant_patent(
         "workflow_state": record.workflow_state,
     }
 
-    record.workflow_state = WorkflowState.GRANTED.value
-    record.evidence = {**(record.evidence or {}), "granted_at": datetime.now(UTC).isoformat(), "granted_by": current_user.get("id")}
-    await db.commit()
-
-    log_audit(
-        actor=current_user.get("id"),
-        action="PATENT_GRANTED",
-        target_type="ip_record",
-        target_id=record.id,
-        status="success",
-        before=before,
-        after={"workflow_state": record.workflow_state, "verification_status": record.verification_status},
+    actor_sub = current_user.get("id")
+    actor_exists = bool(
+        actor_sub
+        and (await db.execute(select(User.id).where(User.id == actor_sub))).scalar_one_or_none()
     )
+
+    record.workflow_state = WorkflowState.GRANTED.value
+    record.evidence = {**(record.evidence or {}), "granted_at": datetime.now(UTC).isoformat(), "granted_by": actor_sub}
+    after = {"workflow_state": record.workflow_state, "verification_status": record.verification_status}
+    db.add(
+        AuditLog(
+            actor_id=actor_sub if actor_exists else None,
+            actor_role=current_user.get("role"),
+            action="PATENT_GRANTED",
+            entity_type="ip_record",
+            entity_id=record.id,
+            target_type="ip_record",
+            target_id=record.id,
+            previous_value=before,
+            new_value=after,
+            before_state=before,
+            after_state=after,
+            details={"status": "success", "actor_sub": actor_sub},
+            extra={"status": "success", "actor_sub": actor_sub},
+            reason="PATENT_GRANTED",
+        )
+    )
+    await db.commit()
 
     return {
         "id": record.id,

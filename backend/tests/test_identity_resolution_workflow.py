@@ -521,7 +521,7 @@ def test_authorization(client, identity_fixture):
     res = client.post(url, json={"action": "confirm"}, headers=headers)
     assert res.status_code == 403, f"Expected 403 Forbidden for outsider, got {res.status_code}"
 
-    # HOD of the department IS authorized
+    # Authoritative Rule D: HODs are strictly read-only and may not mutate contributor identity
     hod_token = _tok(
         identity_fixture["hod_id"],
         role="hod_admin",
@@ -529,4 +529,4 @@ def test_authorization(client, identity_fixture):
     )
     hod_headers = _headers(client, hod_token)
     res_hod = client.post(url, json={"action": "confirm"}, headers=hod_headers)
-    assert res_hod.status_code == 200, f"Expected 200 OK for HOD, got {res_hod.status_code}"
+    assert res_hod.status_code == 403, f"Expected 403 Forbidden for read-only HOD, got {res_hod.status_code}"

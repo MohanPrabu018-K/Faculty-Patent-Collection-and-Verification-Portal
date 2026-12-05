@@ -7,12 +7,87 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, union
 from sqlalchemy.orm import selectinload
 
 from app.core.database import get_async_session_context
 from app.models.base import Department, IpContributor, IpRecord, User, VerificationAttempt
-from app.services.export_renderers import api_date_only, render_csv, render_docx, render_json, render_pdf, render_txt, render_xlsx
+from app.services.export_renderers import ExportRecordRow, api_date_only, render_pdf, render_xlsx
+
+_CONFIRMED_CONTRIB_STATUSES = ("CONFIRMED", "CONFIRMED_INTERNAL", "ACCEPTED", "APPROVED")
+
+
+def _represented_dept_clause(department_id: str):
+    """Records belonging to ``department_id`` directly or via a confirmed internal contributor."""
+    contrib_record_ids = (
+        select(IpContributor.ip_record_id)
+        .join(User, User.id == IpContributor.user_id)
+        .where(
+            IpContributor.is_external.is_(False),
+            IpContributor.match_status.in_(_CONFIRMED_CONTRIB_STATUSES),
+            User.department_id == department_id,
+        )
+    )
+    return or_(
+        IpRecord.department_id == department_id,
+        IpRecord.id.in_(contrib_record_ids),
+    )
+
+
+def _department_record_links_subquery():
+    """Deduplicated ``(department_id, canonical_key, verification_status)`` relation.
+
+    Attributes each canonical record once per represented internal department
+    (direct record department or confirmed non-external internal contributor
+    department) while mapping genuinely department-less records to ``None``.
+    """
+    canonical_key = func.coalesce(IpRecord.master_ip_id, IpRecord.id)
+    direct = (
+        select(
+            IpRecord.department_id.label("department_id"),
+            canonical_key.label("ckey"),
+            IpRecord.verification_status.label("ver_status"),
+        )
+        .select_from(IpRecord)
+        .where(IpRecord.department_id.is_not(None))
+    )
+    contrib = (
+        select(
+            User.department_id.label("department_id"),
+            canonical_key.label("ckey"),
+            IpRecord.verification_status.label("ver_status"),
+        )
+        .select_from(IpRecord)
+        .join(IpContributor, IpContributor.ip_record_id == IpRecord.id)
+        .join(User, User.id == IpContributor.user_id)
+        .where(
+            IpContributor.is_external.is_(False),
+            IpContributor.match_status.in_(_CONFIRMED_CONTRIB_STATUSES),
+            User.department_id.is_not(None),
+        )
+    )
+    internal_contrib_record_ids = (
+        select(IpContributor.ip_record_id)
+        .join(User, User.id == IpContributor.user_id)
+        .where(
+            IpContributor.is_external.is_(False),
+            IpContributor.match_status.in_(_CONFIRMED_CONTRIB_STATUSES),
+            User.department_id.is_not(None),
+        )
+    )
+    unassigned = (
+        select(
+            IpRecord.department_id.label("department_id"),
+            canonical_key.label("ckey"),
+            IpRecord.verification_status.label("ver_status"),
+        )
+        .select_from(IpRecord)
+        .where(
+            IpRecord.department_id.is_(None),
+            ~IpRecord.id.in_(internal_contrib_record_ids),
+        )
+    )
+    return union(direct, contrib, unassigned).subquery("dept_record_links")
 
 
 class SearchSortField(Enum):
@@ -133,12 +208,8 @@ class DepartmentAnalytics:
 
 
 class ExportFormat(Enum):
-    CSV = "csv"
     EXCEL = "excel"
-    JSON = "json"
     PDF = "pdf"
-    DOCX = "docx"
-    TXT = "txt"
 
 
 @dataclass
@@ -184,9 +255,33 @@ class SearchService:
                     )
                 )
             if user_role == "faculty" and user_id:
-                clauses.append(IpRecord.uploader_id == user_id)
-            elif filters.faculty_id:
-                clauses.append(User.faculty_id == filters.faculty_id)
+                from app.api.faculty import _faculty_record_scope
+
+                clauses.append(_faculty_record_scope(user_id))
+            elif user_role == "hod_admin":
+                from app.api.hod import _hod_visible_record_ids
+
+                visible_ids = await _hod_visible_record_ids(
+                    session,
+                    str(user_id or ""),
+                    str(filters.department_id or ""),
+                )
+                if not visible_ids:
+                    return SearchResponse(
+                        results=[],
+                        total=0,
+                        page=page,
+                        per_page=per_page,
+                        total_pages=0,
+                        query_time_ms=round((time.time() - start) * 1000, 2),
+                        facets={},
+                    )
+                clauses.append(IpRecord.id.in_(sorted(visible_ids)))
+            else:
+                if filters.faculty_id:
+                    clauses.append(User.faculty_id == filters.faculty_id)
+                if filters.department_id:
+                    clauses.append(_represented_dept_clause(filters.department_id))
             if filters.uploader_id:
                 clauses.append(IpRecord.uploader_id == filters.uploader_id)
             if filters.ip_type:
@@ -201,8 +296,6 @@ class SearchService:
                 clauses.append(IpRecord.title.ilike(f"%{filters.title}%"))
             if filters.faculty_name:
                 clauses.append(User.full_name.ilike(f"%{filters.faculty_name}%"))
-            if filters.department_id:
-                clauses.append(IpRecord.department_id == filters.department_id)
             if filters.designation_id:
                 clauses.append(IpRecord.designation_id == filters.designation_id)
             if filters.verification_status:
@@ -246,9 +339,32 @@ class SearchService:
                 results.append(SearchResult(id=record.id, ip_type=record.ip_type, patent_number=record.patent_number, design_number=record.design_number, application_number=record.application_number, title=record.title, applicant=record.applicant, filing_date=record.filing_date.isoformat() if record.filing_date else None, registration_date=record.registration_date.isoformat() if record.registration_date else None, certificate_date=api_date_only(record.certificate_date), grant_date=api_date_only(record.grant_date), verification_status=record.verification_status, processing_status=record.processing_status, faculty_name=record.uploader.full_name if record.uploader else None, faculty_id=record.uploader.faculty_id if record.uploader else None, department=record.department.name if record.department else None, institution=None, contributor_count=contributor_count, is_collaborative=contributor_count > 1, created_at=record.created_at.isoformat() if record.created_at else None, score=1.0))
             return SearchResponse(results=results, total=total, page=page, per_page=per_page, total_pages=(total + per_page - 1) // per_page, query_time_ms=round((time.time() - start) * 1000, 2), facets={})
 
-    async def get_suggestions(self, query: str, limit: int = 10) -> list[str]:
+    async def get_suggestions(
+        self,
+        query: str,
+        limit: int = 10,
+        user_role: str = "super_admin",
+        user_id: str | None = None,
+        department_id: str | None = None,
+    ) -> list[str]:
         async with get_async_session_context() as session:
-            rows = await session.execute(select(IpRecord.title).where(IpRecord.title.ilike(f"%{query}%")).order_by(IpRecord.created_at.desc()).limit(limit))
+            stmt = select(IpRecord.title).where(IpRecord.title.ilike(f"%{query}%"))
+            if user_role == "faculty" and user_id:
+                from app.api.faculty import _faculty_record_scope
+
+                stmt = stmt.where(_faculty_record_scope(user_id))
+            elif user_role == "hod_admin":
+                from app.api.hod import _hod_visible_record_ids
+
+                visible_ids = await _hod_visible_record_ids(
+                    session,
+                    str(user_id or ""),
+                    str(department_id or ""),
+                )
+                if not visible_ids:
+                    return []
+                stmt = stmt.where(IpRecord.id.in_(sorted(visible_ids)))
+            rows = await session.execute(stmt.order_by(IpRecord.created_at.desc()).limit(limit))
             return [row[0] for row in rows.all() if row[0]]
 
 
@@ -264,44 +380,49 @@ class AnalyticsService:
             )).one()
 
             # --- Query 2: IpRecord counts (4 values from 1 query) ---
+            canonical_key = func.coalesce(IpRecord.master_ip_id, IpRecord.id)
             ip_row = (await session.execute(
                 select(
-                    func.count(func.distinct(IpRecord.master_ip_id)).label("total_ip_records"),
-                    func.count(func.distinct(IpRecord.master_ip_id)).filter(IpRecord.verification_status == "VERIFIED").label("verified_records"),
-                    func.count().filter(IpRecord.verification_status.in_(["UNVERIFIED", "VERIFICATION_REQUIRED"])).label("pending_verification"),
-                    func.count().filter(IpRecord.processing_status.in_(["PENDING", "QUEUED", "PROCESSING"])).label("pending_processing"),
+                    func.count(func.distinct(canonical_key)).label("total_ip_records"),
+                    func.count(func.distinct(canonical_key)).filter(IpRecord.verification_status == "VERIFIED").label("verified_records"),
+                    func.count(func.distinct(canonical_key)).filter(IpRecord.verification_status.in_(["UNVERIFIED", "VERIFICATION_REQUIRED"])).label("pending_verification"),
+                    func.count(func.distinct(canonical_key)).filter(IpRecord.processing_status.in_(["PENDING", "QUEUED", "PROCESSING"])).label("pending_processing"),
                 )
             )).one()
 
-            # --- Query 3-7: GROUP BY queries (5 queries, each returns multiple rows) ---
+            # --- Query 3-7: GROUP BY queries (canonical_key avoids double-counting linked records) ---
             by_ip_type = {row[0]: row[1] for row in (await session.execute(
-                select(IpRecord.ip_type, func.count(func.distinct(IpRecord.master_ip_id))).group_by(IpRecord.ip_type)
+                select(IpRecord.ip_type, func.count(func.distinct(canonical_key))).group_by(IpRecord.ip_type)
             )).all()}
 
             by_verification_status = {row[0]: row[1] for row in (await session.execute(
-                select(IpRecord.verification_status, func.count()).group_by(IpRecord.verification_status)
+                select(IpRecord.verification_status, func.count(func.distinct(canonical_key))).group_by(IpRecord.verification_status)
             )).all()}
 
             by_processing_status = {row[0]: row[1] for row in (await session.execute(
-                select(IpRecord.processing_status, func.count()).group_by(IpRecord.processing_status)
+                select(IpRecord.processing_status, func.count(func.distinct(canonical_key))).group_by(IpRecord.processing_status)
             )).all()}
 
+            dept_links = _department_record_links_subquery()
             by_department = {row[0] or "Unknown": row[1] for row in (await session.execute(
-                select(Department.name, func.count(func.distinct(IpRecord.master_ip_id)))
-                .select_from(IpRecord).join(Department, Department.id == IpRecord.department_id, isouter=True)
+                select(Department.name, func.count(func.distinct(dept_links.c.ckey)))
+                .select_from(dept_links)
+                .join(Department, Department.id == dept_links.c.department_id, isouter=True)
                 .group_by(Department.name)
             )).all()}
 
             by_year = {str(row[0]): row[1] for row in (await session.execute(
-                select(func.extract("year", IpRecord.created_at), func.count())
+                select(func.extract("year", IpRecord.created_at), func.count(func.distinct(canonical_key)))
                 .group_by(func.extract("year", IpRecord.created_at))
             )).all()}
 
             # --- Query 8-9: Cross-table counts ---
             collaborative_rows = (await session.execute(
-                select(func.count()).select_from(IpRecord)
+                select(canonical_key)
+                .select_from(IpRecord)
                 .join(IpContributor, IpContributor.ip_record_id == IpRecord.id)
-                .group_by(IpRecord.id).having(func.count(IpContributor.id) > 1)
+                .group_by(canonical_key)
+                .having(func.count(IpContributor.id) > 1)
             )).all()
 
             external_contributions = (await session.execute(
@@ -311,7 +432,7 @@ class AnalyticsService:
             # --- Query 10-11: Trend queries (reuse expression object for date_trunc) ---
             upload_bucket = func.date_trunc("month", IpRecord.created_at)
             upload_trend = [TimeSeriesPoint(date=str(row[0]), value=row[1]) for row in (await session.execute(
-                select(upload_bucket, func.count()).group_by(upload_bucket).order_by(upload_bucket)
+                select(upload_bucket, func.count(func.distinct(canonical_key))).group_by(upload_bucket).order_by(upload_bucket)
             )).all()]
 
             verif_bucket = func.date_trunc("month", VerificationAttempt.created_at)
@@ -366,23 +487,26 @@ class AnalyticsService:
     async def get_by_department(self, department_id: str | None = None, page: int = 1, per_page: int = 20) -> tuple[list[DepartmentAnalytics], int]:
         async with get_async_session_context() as session:
             query = select(Department)
+            count_query = select(func.count()).select_from(Department)
             if department_id:
                 query = query.where(Department.id == department_id)
+                count_query = count_query.where(Department.id == department_id)
             departments = (await session.execute(query.offset((page - 1) * per_page).limit(per_page))).scalars().all()
-            total = (await session.execute(select(func.count()).select_from(Department))).scalar_one()
+            total = (await session.execute(count_query)).scalar_one()
             dept_ids = [d.id for d in departments]
             # Single grouped query for IpRecord counts + single grouped query for faculty counts
             ip_counts_map: dict[str, Any] = {}
             fac_counts_map: dict[str, int] = {}
             if dept_ids:
+                dept_links = _department_record_links_subquery()
                 ip_rows = (await session.execute(
                     select(
-                        IpRecord.department_id,
-                        func.count(func.distinct(IpRecord.master_ip_id)).label("total"),
-                        func.count(func.distinct(IpRecord.master_ip_id)).filter(IpRecord.verification_status == "VERIFIED").label("verified"),
+                        dept_links.c.department_id,
+                        func.count(func.distinct(dept_links.c.ckey)).label("total"),
+                        func.count(func.distinct(dept_links.c.ckey)).filter(dept_links.c.ver_status == "VERIFIED").label("verified"),
                     )
-                    .where(IpRecord.department_id.in_(dept_ids))
-                    .group_by(IpRecord.department_id)
+                    .where(dept_links.c.department_id.in_(dept_ids))
+                    .group_by(dept_links.c.department_id)
                 )).all()
                 ip_counts_map = {r.department_id: r for r in ip_rows}
                 # Authoritative faculty count comes from User.department_id —
@@ -418,28 +542,27 @@ class ExportService:
         self._jobs: dict[str, dict] = {}
 
     @staticmethod
-    def _render(format: ExportFormat, records: list[Any], selected_fields: list[str] | None = None) -> bytes:
-        """Render records in the requested export format.
-
-        Each format produces genuinely distinct output: CSV via the csv module,
-        JSON as a document, .xlsx via a stdlib zipfile package, and PDF via a
-        minimal zero-dependency writer. No format silently emits another's bytes.
-        """
-        if format is ExportFormat.CSV:
-            return render_csv(records, selected_fields)
-        if format is ExportFormat.JSON:
-            return render_json(records, selected_fields)
+    def _render(
+        format: ExportFormat,
+        records: list[Any],
+        selected_fields: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> bytes:
+        """Render records strictly as Excel (.xlsx) or PDF."""
         if format is ExportFormat.EXCEL:
-            return render_xlsx(records, selected_fields)
+            return render_xlsx(records, selected_fields, metadata=metadata)
         if format is ExportFormat.PDF:
-            return render_pdf(records, selected_fields)
-        if format is ExportFormat.DOCX:
-            return render_docx(records, selected_fields)
-        if format is ExportFormat.TXT:
-            return render_txt(records, selected_fields)
+            return render_pdf(records, selected_fields, metadata=metadata)
         raise ValueError(f"Unsupported export format: {format}")
 
-    async def create_export(self, format: ExportFormat, filters: dict[str, Any], user_id: str) -> ExportJob:
+    async def create_export(
+        self,
+        format: ExportFormat,
+        filters: dict[str, Any],
+        user_id: str,
+        user_role: str = "super_admin",
+        user_department_id: str | None = None,
+    ) -> ExportJob:
         # uuid suffix: the old int(time.time()) id collided when two exports
         # started within the same second and jobs were lost on restart note —
         # uniqueness at least holds within a process lifetime.
@@ -447,10 +570,25 @@ class ExportService:
         async with get_async_session_context() as session:
             from datetime import datetime as _dt
             query = select(IpRecord)
-            if filters.get("faculty_id"):
-                query = query.where(IpRecord.uploader_id == filters["faculty_id"])
-            if filters.get("department_id"):
-                query = query.where(IpRecord.department_id == filters["department_id"])
+            empty_scope = False
+            if user_role == "faculty":
+                from app.api.faculty import _faculty_record_scope
+
+                query = query.where(_faculty_record_scope(user_id))
+            elif user_role == "hod_admin":
+                from app.api.hod import _hod_visible_record_ids
+
+                hod_dept = user_department_id or filters.get("department_id") or ""
+                visible_ids = await _hod_visible_record_ids(session, str(user_id or ""), str(hod_dept))
+                if not visible_ids:
+                    empty_scope = True
+                else:
+                    query = query.where(IpRecord.id.in_(sorted(visible_ids)))
+            else:
+                if filters.get("faculty_id"):
+                    query = query.where(IpRecord.uploader_id == filters["faculty_id"])
+                if filters.get("department_id"):
+                    query = query.where(_represented_dept_clause(filters["department_id"]))
             if filters.get("ip_type"):
                 query = query.where(IpRecord.ip_type == filters["ip_type"])
             if filters.get("verification_status"):
@@ -476,11 +614,130 @@ class ExportService:
             if filters.get("search") or filters.get("query"):
                 like = f"%{filters.get('search') or filters.get('query')}%"
                 query = query.where(or_(IpRecord.title.ilike(like), IpRecord.patent_number.ilike(like), IpRecord.application_number.ilike(like), IpRecord.design_number.ilike(like), IpRecord.applicant.ilike(like)))
-            records = (await session.execute(query.order_by(IpRecord.created_at.desc()).limit(5000))).scalars().all()
+            records = [] if empty_scope else (await session.execute(query.order_by(IpRecord.created_at.desc()).limit(5000))).scalars().all()
+            export_rows = await self._build_export_rows(session, list(records))
+            meta = await self._build_export_metadata(session, filters, user_role=user_role, user_department_id=user_department_id)
             selected_fields = filters.get("selected_fields")
-            file_data = self._render(format, list(records), selected_fields)
+            file_data = self._render(format, export_rows, selected_fields, metadata=meta)
             self._jobs[job_id] = {"id": job_id, "format": format.value, "filters": filters, "status": "completed", "created_at": datetime.now(UTC), "created_by": user_id, "record_count": len(records), "file_data": file_data, "file_path": None, "error": None}
             return ExportJob(id=job_id, format=format, filters=filters, status="completed", created_at=self._jobs[job_id]["created_at"], completed_at=datetime.now(UTC), record_count=len(records))
+
+    @staticmethod
+    async def _build_export_rows(session: Any, records: list[IpRecord]) -> list[ExportRecordRow]:
+        """Assemble standardized export rows using canonical DB departments only."""
+        if not records:
+            return []
+        rec_ids = [r.id for r in records]
+        contribs = (
+            await session.execute(
+                select(IpContributor)
+                .where(IpContributor.ip_record_id.in_(rec_ids))
+                .order_by(
+                    IpContributor.author_position.asc(),
+                    IpContributor.contributor_order.asc(),
+                    IpContributor.id.asc(),
+                )
+            )
+        ).scalars().all()
+
+        user_ids: set[str] = {r.uploader_id for r in records if r.uploader_id}
+        user_ids.update(c.user_id for c in contribs if c.user_id)
+        user_info: dict[str, tuple[str | None, str | None]] = {}
+        if user_ids:
+            for uid, full_name, dept_name in (
+                await session.execute(
+                    select(User.id, User.full_name, Department.name)
+                    .outerjoin(Department, Department.id == User.department_id)
+                    .where(User.id.in_(user_ids))
+                )
+            ).all():
+                user_info[uid] = (full_name, dept_name)
+
+        by_record: dict[str, list[IpContributor]] = {}
+        for c in contribs:
+            by_record.setdefault(c.ip_record_id, []).append(c)
+
+        out: list[ExportRecordRow] = []
+        for idx, rec in enumerate(records, start=1):
+            authors: list[str] = []
+            seen_authors: set[tuple[str, bool]] = set()
+            rec_contribs = by_record.get(rec.id, [])
+            for c in rec_contribs:
+                is_ext = bool(
+                    c.is_external
+                    or c.contributor_type == "EXTERNAL"
+                    or c.match_status == "CONFIRMED_EXTERNAL"
+                )
+                if is_ext:
+                    disp_name = (c.name or "").strip() or "External Contributor"
+                    label = f"{disp_name} (External)"
+                elif c.user_id and c.user_id in user_info:
+                    u_name, u_dept = user_info[c.user_id]
+                    disp_name = (u_name or c.name or "").strip() or "Faculty"
+                    label = f"{disp_name} \u2013 {u_dept}" if u_dept else disp_name
+                else:
+                    disp_name = (c.name or "").strip()
+                    label = disp_name
+                dedup_key = (" ".join(disp_name.lower().split()), is_ext)
+                if label and dedup_key not in seen_authors:
+                    seen_authors.add(dedup_key)
+                    authors.append(label)
+
+            if not authors:
+                if rec.uploader_id and rec.uploader_id in user_info:
+                    u_name, u_dept = user_info[rec.uploader_id]
+                    if u_name:
+                        authors.append(f"{u_name} \u2013 {u_dept}" if u_dept else u_name)
+                elif rec.contributor_name:
+                    authors.append(rec.contributor_name.strip())
+
+            out.append(
+                ExportRecordRow(
+                    s_no=idx,
+                    title=(rec.title or "").strip() or "Untitled Patent Record",
+                    patent_number=(
+                        rec.patent_number
+                        or rec.design_number
+                        or rec.application_number
+                        or rec.serial_number
+                        or ""
+                    ),
+                    grant_date=rec.grant_date,
+                    authors=authors,
+                )
+            )
+        return out
+
+    @staticmethod
+    async def _build_export_metadata(
+        session: Any,
+        filters: dict[str, Any],
+        *,
+        user_role: str,
+        user_department_id: str | None,
+    ) -> dict[str, Any]:
+        parts: list[str] = []
+        dept_id = user_department_id if user_role == "hod_admin" else filters.get("department_id")
+        if dept_id:
+            dept_name = (
+                await session.execute(select(Department.name).where(Department.id == dept_id))
+            ).scalar_one_or_none()
+            if dept_name:
+                parts.append(f"Department: {dept_name}")
+        if filters.get("workflow_state"):
+            parts.append(f"State: {filters['workflow_state']}")
+        if filters.get("ip_type"):
+            parts.append(f"Type: {filters['ip_type']}")
+        if filters.get("verification_status"):
+            parts.append(f"Verification: {filters['verification_status']}")
+        if filters.get("search") or filters.get("query"):
+            parts.append(f"Query: {filters.get('search') or filters.get('query')}")
+        if not parts:
+            parts.append("All Accessible Patent Records" if user_role == "super_admin" else "Authorized Scope")
+        return {
+            "report_title": "Institutional Patent Export Report",
+            "filter_summary": " | ".join(parts),
+        }
 
     async def get_job_status(self, job_id: str) -> dict | None:
         return self._jobs.get(job_id)
@@ -524,6 +781,18 @@ async def get_analytics_overview(date_from: str | None = None, date_to: str | No
     return await get_analytics_service().get_overview(date_from, date_to)
 
 
-async def create_export_job(format: ExportFormat, filters: dict[str, Any], user_id: str) -> ExportJob:
-    return await get_export_service().create_export(format, filters, user_id)
+async def create_export_job(
+    format: ExportFormat,
+    filters: dict[str, Any],
+    user_id: str,
+    user_role: str = "super_admin",
+    user_department_id: str | None = None,
+) -> ExportJob:
+    return await get_export_service().create_export(
+        format,
+        filters,
+        user_id,
+        user_role=user_role,
+        user_department_id=user_department_id,
+    )
 

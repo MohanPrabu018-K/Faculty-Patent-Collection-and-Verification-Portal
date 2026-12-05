@@ -89,14 +89,14 @@ export function AdminSettingsPage() {
         </div>
       </SectionCard>
 
-      <SectionCard title="Email delivery" subtitle="Password-reset delivery operability (no secrets shown).">
+      <SectionCard title="Email delivery" subtitle="Password-reset OTP delivery operability (no secrets shown).">
         <div className="stack">
           <StatusRow
             label={`Email delivery${mail.provider ? ` (${display(mail.provider)})` : ''}`}
             status={String(mail.status || 'DISABLED')}
             note={String(mail.status) === 'CONFIGURED'
-              ? `Reset emails can be sent. Links expire after ${display(mail.reset_token_expiry_hours)} hour(s).`
-              : 'Not configured: password-reset emails cannot be delivered until an email provider (Brevo or SMTP) is configured on the server.'}
+              ? `Reset OTP emails are sent via Resend. Codes expire after ${display(mail.otp_expiry_minutes ?? 5)} minute(s) (max ${display(mail.otp_max_attempts ?? 5)} attempts, ${display(mail.otp_resend_cooldown_seconds ?? 60)}s resend cooldown).`
+              : 'Not configured: password-reset OTP emails cannot be delivered until Resend (RESEND_API_KEY) is configured on the server.'}
           />
         </div>
       </SectionCard>

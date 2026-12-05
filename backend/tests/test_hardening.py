@@ -217,7 +217,10 @@ def ref_record():
                 await db.execute(
                     _select(IpFile, IpRecord)
                     .join(IpRecord, IpFile.ip_record_id == IpRecord.id)
-                    .where(IpRecord.department_id.isnot(None))
+                    .where(
+                        IpRecord.department_id.isnot(None),
+                        IpRecord.workflow_state.in_(("FACULTY_ASSOCIATION_COMPLETE", "VERIFIED", "GRANTED")),
+                    )
                     .order_by(IpFile.created_at.desc())
                     .limit(300)
                 )
@@ -260,7 +263,7 @@ def ref_record():
                     department_id="dept-a",
                     historical_department_id="dept-a",
                     historical_department_name="Department A",
-                    workflow_state="VERIFICATION_PENDING",
+                    workflow_state="FACULTY_ASSOCIATION_COMPLETE",
                     verification_status="UNVERIFIED",
                     processing_status="COMPLETED",
                     qr_data='[]',

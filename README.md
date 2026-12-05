@@ -1,93 +1,86 @@
-# Faculty Patent Collection Portal
+# Faculty Patent Collection & Verification Portal (FPP)
 
-Institutional web portal that collects, verifies, organizes, and manages faculty
-**patents and design registrations**. Free-first, no Docker, no mandatory paid APIs.
+Institutional web portal for collecting, extracting, verifying, associating, governing, and exporting **faculty patents and design registrations** on a ₹0.00 / free-first infrastructure stack.
 
-> **AI assists. Rules validate. Evidence supports. Humans confirm uncertainty.
-> The database stores controlled results.**
+> **Core Principle:** AI and OCR assist extraction; deterministic rules validate; evidence supports; humans resolve uncertainty; PostgreSQL stores controlled results.
 
-See [`PROJECT_BLUEPRINT.md`](PROJECT_BLUEPRINT.md) for the full master reference.
+---
 
-## Architecture (current)
+## Key Capabilities
 
-| Layer | Choice |
-|-------|--------|
-| API | FastAPI + Pydantic v2 (async), SQLAlchemy 2.0 + Alembic |
-| Database | PostgreSQL 16 — single source of truth |
-| Document processing | **FastAPI `BackgroundTasks`** — the deterministic 11-agent pipeline runs in-process (no Celery, no Redis, no queue) |
-| OCR | **Local-first**: PyMuPDF embedded text → PaddleOCR (optional) → **Tesseract** (local, open-source; set `TESSERACT_CMD` if not on `PATH`) → OCR.Space (optional external fallback, HTTP-429 retry/backoff, degrades gracefully when unset/failing) |
-| QR | `pyzbar` (OpenCV fallback) |
-| PDF | PyMuPDF + pdfplumber |
-| Frontend | React 18 + TypeScript + Vite |
-| Auth | Argon2id + JWT httpOnly SameSite cookie + double-submit CSRF |
+- **Zero-Cost, In-Process Document Pipeline:** FastAPI `BackgroundTasks` executes the 12-agent extraction and validation pipeline without Celery or Redis.
+- **Local-First Multi-Jurisdiction OCR:** PyMuPDF embedded text extraction -> optional PaddleOCR -> local Tesseract (`250 DPI` cover / `144 DPI` inner pages + targeted corrupt-wrapper override) -> optional OCR.Space emergency fallback -> `pyzbar`/OpenCV QR decoding. Covers Indian patent certificates (Rule 74), Indian journal publications (u/s 11A), EP B1, WIPO/PCT, and US patents.
+- **Strict Role-Separated Governance Workflow:**
+  - **Faculty (`faculty`):** Upload patent/design documents, auto-associated as uploader, confirm metadata reviews, send association requests to other internal co-authors, and accept/reject incoming requests.
+  - **HOD (`hod_admin`):** Strictly **read-only** department-scoped oversight (`1` active HOD per department enforced at DB level). Sees records only after faculty associations complete.
+  - **Super Admin (`super_admin`):** Institution-wide analytics, faculty/department/designation CRUD, duplicate/conflict resolution, manual institutional verification fallback, and transactional row-locked **Patent Grant** (`GRANTED` terminal state).
+- **Controlled Department Attribution:** Internal faculty departments resolve exclusively from `User.department_id -> Department.name` (never guessed from OCR). External contributors (`is_external=True`) store `department=None`, render as `(External)`, and are blocked from receiving internal association requests.
+- **Standardized Official Exports:** Role-scoped, pixel-clean **PDF** (A4 Landscape, repeating headers, `Page X of Y`) and OOXML **Excel (`.xlsx`)** (`Patents Report`, frozen header, `autoFilter`, serial `dd-mm-yyyy` grant dates) using `Asia/Kolkata` calendar parity.
+- **Resend Password-Reset OTP Flow:** 6-digit CSPRNG OTP with 5-minute expiry, 5-attempt lockout, 60-second cooldown, hashed DB storage (`password_reset_otp`), and single-use reset token.
+- **Persistent Free Storage (`STORAGE_BACKEND=gdrive`):** Google Drive OAuth 2.0 user credentials (15 GB free quota) with automatic on-demand recovery after container restarts on Render free tier.
 
-### Upload → processing flow
+---
 
-```
-POST /api/v1/uploads/  →  IpRecord/IpFile/ProcessingJob rows (status QUEUED)
-                       →  background_tasks.add_task(run_document_pipeline, ...)
-                       →  202 Accepted
-run_document_pipeline  →  AIOrchestrator.execute()  →  11 deterministic agents:
-   1 Classification · 2 QR · 3 OCR Extraction (local-first: Tesseract) · 4 Understanding
-   5 Verification · 6 Identity · 7 Duplicate · 8 Conflict
-   9 Association · 10 Data Quality · 11 Analytics
-                       →  persist extracted fields + ProcessingJob rows to PostgreSQL
-                       →  processing_status: COMPLETED | COMPLETED_WITH_ERRORS
-                                             | AWAITING_REVIEW | FAILED
-GET /api/v1/uploads/{id}/status  →  UI polls until terminal status
-```
+## Technology Stack
 
-## Configuration
+| Layer | Technology |
+|---|---|
+| **Backend API** | Python 3.12, FastAPI, Pydantic v2 (`pydantic-settings`), Uvicorn, Structlog |
+| **Database & Migrations** | PostgreSQL 16 (Neon managed in prod), SQLAlchemy 2.0 (`asyncpg` + `psycopg2`), Alembic (`001` -> `013`) |
+| **OCR, PDF & Exports** | PyMuPDF (`fitz`), Tesseract OCR, `pyzbar`, OpenCV (`headless`), stdlib OOXML ZIP builder |
+| **Frontend** | React 19, TypeScript, Vite 8, React Router DOM, TanStack React Query, React Hook Form + Zod |
+| **Auth & Security** | Argon2id password/OTP hashing, HS256 JWT (`access` + `refresh`), HttpOnly `SameSite` cookies + double-submit CSRF |
+| **Email & Storage** | Resend HTTP API (`httpx`, password-reset OTP), Google Drive API v3 (OAuth 2.0), optional S3/R2 & local storage |
 
-Copy `.env.example` to `.env` and fill in values. Local OCR block:
+---
+
+## Core Patent Lifecycle Workflow
 
 ```
-TESSERACT_CMD=                 # optional: explicit path if tesseract is not on PATH
-                              # (e.g. C:\Program Files\Tesseract-OCR\tesseract.exe)
-TESSERACT_LANGS=eng
-OCRSPACE_FALLBACK_ENABLED=true # set false to disable the external fallback entirely
+Upload (PDF/Image)
+  └─▶ In-Process 12-Agent Orchestrator (BackgroundTasks)
+        ├─▶ Metadata, Patent/App Numbers, Dates, Title & Contributors Extracted
+        ├─▶ Faculty Identity Match (CONFIRMED_INTERNAL / PROBABLE / AMBIGUOUS / EXTERNAL)
+        └─▶ Uploader Auto-Associated ─▶ Explicit Requests to Other Internal Co-Authors
+              └─▶ All Internal Accept ─▶ FACULTY_ASSOCIATION_COMPLETE
+                    └─▶ Super Admin Manual/Official Check ─▶ VERIFIED
+                          └─▶ Super Admin Row-Locked Grant (confirm=true) ─▶ GRANTED (Immutable)
 ```
 
-OCR.Space (optional external fallback) block:
+---
 
-```
-OCRSPACE_API_KEY=            # free key from https://ocr.space/ocrapi  (configure locally; do not commit)
-OCRSPACE_API_URL=https://api.ocr.space/parse/image
-OCRSPACE_LANGUAGE=eng
-OCRSPACE_OCR_ENGINE=2
-OCRSPACE_TIMEOUT_SECONDS=30
-OCRSPACE_MAX_RETRIES=3        # retry HTTP 429 / transient failures
-OCRSPACE_BACKOFF_SECONDS=2.0  # linear backoff * attempt
-```
+## Local Development Quick Start
 
-Leave `OCRSPACE_API_KEY` empty to run fully offline: the local engines still OCR
-scanned pages, and without a fallback key the pipeline records a warning instead
-of making an external call.
+1. **Prerequisites:** Python 3.12, Node.js 20+, PostgreSQL 16, Tesseract OCR, and `libzbar` (see [Development & Setup Guide](docs/DEVELOPMENT_AND_SETUP.md)).
+2. **Configure environment:** Copy `.env.example` to `.env` (and `backend/.env` if needed) with local PostgreSQL credentials. Never commit `.env` files.
+3. **Install & migrate backend (from repository root):**
+   ```powershell
+   cd backend
+   python -m venv .venv
+   .\.venv\Scripts\activate
+   pip install -r requirements.txt
+   cd ..
+   .\backend\.venv\Scripts\python.exe -m alembic -c alembic.ini upgrade head
+   ```
+4. **Verify OCR dependencies & start services:**
+   ```powershell
+   .\backend\.venv\Scripts\python.exe scripts/check_ocr_deps.py
+   .\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --reload --port 8000
+   ```
+   ```powershell
+   cd frontend
+   npm install
+   npm run dev
+   ```
+5. Open `http://localhost:5173`. Demo credentials are never committed; create local accounts via `backend/create_test_users.py` or `scripts/staging/provision_staging.py` against a disposable database only.
 
-## Running (native, no Docker)
+---
 
-Prerequisites: Python 3.12, Node.js 20+, PostgreSQL 16, libzbar. **No Redis, no
-Celery.** OCR is local-first: install Tesseract for scanned PDFs (see
-[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)) or set `TESSERACT_CMD` to an
-existing binary — run `python scripts/check_ocr_deps.py` to verify availability.
+## Documentation Index
 
-```bash
-# Backend
-cd backend
-python -m venv .venv && . .venv/Scripts/activate   # bash: source .venv/bin/activate
-pip install -e ".[dev]"
-alembic upgrade head
-
-# Two processes
-uvicorn app.main:app --reload      # runs the BackgroundTasks pipeline in-process
-cd ../frontend && npm install && npm run dev
-```
-
-## Tests
-
-```bash
-cd backend && python -m pytest tests -q          # unit / contract / agent tests
-python scripts/e2e_backgroundtasks_pipeline.py   # real upload → 11-agent → PostgreSQL E2E (needs live DB + seeded users)
-cd frontend && npm run build                     # production build
-cd frontend && npx playwright test               # browser E2E (if configured)
-```
+| Document | Contents |
+|---|---|
+| [Architecture](docs/ARCHITECTURE.md) | System topology, database schema & Alembic history (`001`->`013`), auth/CSRF, workflow rules A–F, OCR pipeline, exports |
+| [Development & Setup](docs/DEVELOPMENT_AND_SETUP.md) | Prerequisites, cleaned environment variable reference, local & demo startup, Tesseract/OCR, Google Drive & Resend OTP setup |
+| [Testing & Quality](docs/TESTING_AND_QUALITY.md) | DB safety guards, backend/frontend/Playwright test results, 40-doc multi-jurisdiction OCR benchmark & known limits |
+| [Deployment & Operations](docs/DEPLOYMENT_AND_OPERATIONS.md) | Cloudflare Pages, Render Docker, Neon PostgreSQL, production guards, backups, rollback & release checklist |

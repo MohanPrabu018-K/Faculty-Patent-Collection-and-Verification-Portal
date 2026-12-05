@@ -54,7 +54,7 @@ def main() -> int:
         print("    Windows:  winget install UB-Mannheim.TesseractOCR  (or set TESSERACT_CMD)")
         print("    Debian:   sudo apt-get install -y tesseract-ocr tesseract-ocr-eng")
         print("    macOS:    brew install tesseract")
-        print("  Then re-run this check. See docs/DEPLOYMENT.md 'OCR' section.")
+        print("  Then re-run this check. See docs/DEVELOPMENT_AND_SETUP.md 'Prerequisites' section.")
         return 1
 
     print(f"PATH:  {cmd}")

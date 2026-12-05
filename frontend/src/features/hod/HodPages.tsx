@@ -1,12 +1,11 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { api } from '../../api/client';
 import {
   SectionCard, StatCard, StatusBadge, ErrorBlock, EmptyState,
   Toolbar, TableWrap, Pagination, formatDateTime, formatDate, formatDateOnly, display, docName, personName,
 } from '../../components/ui';
-import { useToast } from '../../stores/toast';
 import { useDebounce } from '../../hooks/useDebounce';
 
 /* --------------------------------- Dashboard -------------------------------- */
@@ -24,7 +23,6 @@ export function HodDashboardPage() {
         <StatCard label="Verified" value={k.verified ?? 0} />
         <StatCard label="Pending" value={k.pending ?? 0} />
         <StatCard label="Rejected" value={k.rejected ?? 0} />
-        <StatCard label="Requires approval" value={k.requires_approval ?? 0} />
         <StatCard label="Open conflicts" value={k.conflicts ?? 0} />
         <StatCard label="Open duplicates" value={k.duplicates ?? 0} />
       </div>
@@ -284,13 +282,7 @@ export function HodConflictsPage() {
 /* --------------------------------- Reports -------------------------------- */
 
 export function HodReportsPage() {
-  const { notify } = useToast();
   const { data, isLoading, error } = useQuery({ queryKey: ['hod-reports'], queryFn: () => api.hodReports() });
-  const reminders = useMutation({
-    mutationFn: () => api.hodReminders({ kind: 'pending_documents' }),
-    onSuccess: (r) => notify('success', `Reminder queued for ${(r as { count?: number }).count ?? 0} pending documents`),
-    onError: () => notify('error', 'Failed to send reminders'),
-  });
 
   if (isLoading && !data) return <div className="loading-inline" style={{ padding: '24px 0' }}><span className="spinner" /><span>Loading department report…</span></div>;
   if (error) return <ErrorBlock error={error} />;
@@ -305,8 +297,7 @@ export function HodReportsPage() {
     <div className="stack-lg">
       <SectionCard
         title="Department Report"
-        subtitle="Aggregated statistics for your department."
-        actions={<button className="btn btn-sm btn-secondary" disabled={reminders.isPending} onClick={() => reminders.mutate()}>Send pending-document reminders</button>}
+        subtitle="Read-only aggregated statistics for your department."
       >
         <div className="grid stats-grid">
           <StatCard label="Documents" value={summary.total_documents ?? 0} />

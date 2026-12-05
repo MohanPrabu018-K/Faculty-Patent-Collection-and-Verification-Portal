@@ -171,9 +171,9 @@ async def test_fix1_confirmed_human_review_survives_reprocessing():
         assert c.match_status == "CONFIRMED_INTERNAL"
         assert c.source == "HUMAN_REVIEW"
         assert c.is_external is False
-        # OCR fields refreshed!
+        # Positional/designation OCR fields refreshed, while canonical DB department is preserved!
         assert c.designation == "Associate Professor"
-        assert c.department == "Electronics & Communication"
+        assert c.department == dept.name
 
         # Cleanup
         await db.execute(delete(IpContributor).where(IpContributor.ip_record_id == rid))

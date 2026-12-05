@@ -136,22 +136,23 @@ def test_export_status_requires_auth():
 
 
 def test_hod_export_is_department_scoped():
+    import io, zipfile
     c = _csrf_client()
-    r = c.post("/api/v1/exports/?format=csv", headers={**HOD_A, **CSRF}, json={"department_id": "dept-b"})
+    r = c.post("/api/v1/exports/?format=excel", headers={**HOD_A, **CSRF}, json={"department_id": "dept-b"})
     assert r.status_code == 202
     job_id = r.json()["job_id"]
     dl = c.get(f"/api/v1/exports/{job_id}/download", headers=HOD_A)
     assert dl.status_code == 200
-    body = dl.text
-    # HOD-A asked for dept-b but must only ever get dept-a rows -> assert no
-    # known dept-b record id leaked. (dept-b uploads are by fac-b-001.)
-    # Structural check: the CSV has a header and does not error.
-    assert body.splitlines()[0].startswith("id,ip_type")
+    assert dl.content[:2] == b"PK"
+    with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+        sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    # Standardized columns header present and scoped cleanly without error
+    assert "Patent Title" in sheet_xml and "Authors Name &amp; Department" in sheet_xml
 
 
 def test_faculty_cannot_download_another_users_export():
     c = _csrf_client()
-    r = c.post("/api/v1/exports/?format=csv", headers={**ADMIN, **CSRF}, json={})
+    r = c.post("/api/v1/exports/?format=pdf", headers={**ADMIN, **CSRF}, json={})
     job_id = r.json()["job_id"]
     # Faculty A tries to grab the admin's export job.
     assert c.get(f"/api/v1/exports/{job_id}/download", headers=FAC_A).status_code == 403

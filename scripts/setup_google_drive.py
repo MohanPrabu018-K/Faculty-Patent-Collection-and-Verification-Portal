@@ -26,10 +26,51 @@ import urllib.request
 from typing import Any
 
 try:
-    import dotenv
-    dotenv.load_dotenv(dotenv.find_dotenv(usecwd=True))
-except ImportError:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
     pass
+
+
+def find_target_env_files() -> list[Path]:
+    """Find all local .env files (root .env and backend/.env) in precedence order."""
+    script_dir = Path(__file__).resolve().parent
+    repo_root = script_dir.parent
+    cwd = Path.cwd()
+
+    candidates = [
+        repo_root / ".env",
+        repo_root / "backend" / ".env",
+        cwd / ".env",
+        cwd / "backend" / ".env",
+    ]
+    seen: set[Path] = set()
+    found: list[Path] = []
+    for p in candidates:
+        try:
+            resolved = p.resolve()
+            if resolved.is_file() and resolved not in seen:
+                seen.add(resolved)
+                found.append(resolved)
+        except Exception:
+            pass
+    return found
+
+
+def load_env_files() -> list[Path]:
+    """Load environment variables from root .env and backend/.env matching backend precedence."""
+    loaded: list[Path] = []
+    for env_path in find_target_env_files():
+        try:
+            import dotenv
+            dotenv.load_dotenv(env_path, override=False)
+            loaded.append(env_path)
+        except ImportError:
+            pass
+    return loaded
+
 
 try:
     from google_auth_oauthlib.flow import InstalledAppFlow
@@ -46,7 +87,7 @@ SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
 def print_banner() -> None:
     print("=" * 72)
-    print("  Faculty Patent Portal (FPP) - Google Drive Zero-Cost Setup (₹0)")
+    print("  Faculty Patent Portal (FPP) - Google Drive Zero-Cost Setup (₹0 / Free Tier)")
     print("=" * 72)
     print(
         "\nThis utility configures Google Drive API document storage using a regular\n"
@@ -278,7 +319,90 @@ def check_google_drive_status(
         return False, f"NETWORK ERROR: Failed to contact Google Drive API: {e}"
 
 
+def verify_folder_access(drive: Any, folder_id: str) -> tuple[bool, str]:
+    """Verify that the folder exists, is accessible by current credentials, and not trashed."""
+    try:
+        folder_info = drive.files().get(
+            fileId=folder_id,
+            fields="id, name, trashed",
+            supportsAllDrives=True,
+        ).execute()
+        if folder_info.get("trashed"):
+            return False, f"Folder '{folder_id}' is in the Google Drive Trash."
+        return True, f"Verified Google Drive folder '{folder_info.get('name')}' (ID: {folder_id}) is active and accessible."
+    except Exception as e:
+        return False, f"Unable to access Google Drive folder '{folder_id}': {e}"
+
+
+def update_env_file(file_path: Path, updates: dict[str, str], make_backup: bool = True) -> bool:
+    """Safely update key-value pairs in a .env file while preserving comments and structure."""
+    if not file_path.exists():
+        return False
+
+    if make_backup:
+        backup_path = file_path.with_name(f"{file_path.name}.bak")
+        try:
+            backup_path.write_bytes(file_path.read_bytes())
+        except Exception as e:
+            print(f"Warning: Failed to create backup {backup_path.name}: {e}")
+
+    lines = file_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    remaining_keys = set(updates.keys())
+    new_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            new_lines.append(line)
+            continue
+
+        key, _ = stripped.split("=", 1)
+        key = key.strip()
+
+        if key in updates:
+            eol = "\n"
+            if line.endswith("\r\n"):
+                eol = "\r\n"
+            new_lines.append(f"{key}={updates[key]}{eol}")
+            remaining_keys.discard(key)
+        else:
+            new_lines.append(line)
+
+    # Append any remaining new keys to the end of the file
+    if remaining_keys:
+        eol = "\n" if not lines or not lines[-1].endswith("\r\n") else "\r\n"
+        if new_lines and not new_lines[-1].endswith(("\n", "\r")):
+            new_lines[-1] += eol
+        new_lines.append(f"{eol}# Added by Google Drive setup utility{eol}")
+        for key in sorted(remaining_keys):
+            new_lines.append(f"{key}={updates[key]}{eol}")
+
+    file_path.write_text("".join(new_lines), encoding="utf-8")
+    return True
+
+
+def persist_credentials(
+    updates: dict[str, str],
+    target_env_files: list[Path] | None = None,
+    make_backup: bool = True,
+) -> list[Path]:
+    """Persist credential updates to .env files and update in-memory os.environ."""
+    for k, v in updates.items():
+        os.environ[k] = v
+
+    if target_env_files is None:
+        target_env_files = find_target_env_files()
+
+    updated: list[Path] = []
+    for env_path in target_env_files:
+        if update_env_file(env_path, updates, make_backup=make_backup):
+            updated.append(env_path)
+
+    return updated
+
+
 def main() -> None:
+    load_env_files()
     parser = argparse.ArgumentParser(description="Generate or test Google Drive OAuth credentials.")
     parser.add_argument("-f", "--credentials-file", help="Path to downloaded Google client secrets JSON file")
     parser.add_argument("--client-id", help="Google Cloud OAuth Client ID")
@@ -290,6 +414,16 @@ def main() -> None:
         "--check-status",
         action="store_true",
         help="Non-interactive status check of existing credentials and folder without opening browser",
+    )
+    parser.add_argument(
+        "--save-env",
+        action="store_true",
+        help="Automatically save fresh credentials to .env and backend/.env without prompting",
+    )
+    parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Fail if credentials are missing instead of prompting interactively",
     )
     args = parser.parse_args()
 
@@ -325,6 +459,9 @@ def main() -> None:
 
     # Option 3: Auto-detect downloaded client_secret JSON files
     if not client_id or not client_secret:
+        if args.non_interactive:
+            print("ERROR: In non-interactive mode, Client ID and Client Secret must be supplied via args or environment.")
+            sys.exit(1)
         found_files = find_downloaded_credentials_files()
         if found_files:
             latest_file = found_files[0]
@@ -339,6 +476,9 @@ def main() -> None:
 
     # Option 4: Interactive manual prompt
     if not client_id or not client_secret:
+        if args.non_interactive:
+            print("ERROR: In non-interactive mode, Client ID and Client Secret must be supplied via args or environment.")
+            sys.exit(1)
         print_instructions()
         client_id = sanitize_credential(input("Enter your Google Client ID: "))
         client_secret = sanitize_credential(input("Enter your Google Client Secret: "))
@@ -392,18 +532,28 @@ def main() -> None:
 
     print("\nAuthentication successful!")
 
-    # Test API connection and offer folder creation
+    # Connect to Drive API to verify or create storage folder
     drive = build("drive", "v3", credentials=creds)
 
-    existing_folder_id = os.environ.get("GOOGLE_DRIVE_FOLDER_ID")
+    existing_folder_id = sanitize_credential(args.folder_id or os.environ.get("GOOGLE_DRIVE_FOLDER_ID"))
     folder_id = existing_folder_id
 
-    if not folder_id:
-        create_folder_prompt = input(
-            "\nDo you want to automatically create a private 'Faculty_Patent_Documents' folder? [Y/n]: "
-        ).strip().lower()
+    # If an existing folder ID was provided, verify it first
+    if folder_id:
+        folder_ok, folder_msg = verify_folder_access(drive, folder_id)
+        if folder_ok:
+            print(f"\n{folder_msg}")
+        else:
+            print(f"\nWARNING regarding existing folder ID '{folder_id}':\n  {folder_msg}")
+            if not args.non_interactive:
+                recreate_prompt = input(
+                    "Do you want to create a new 'Faculty_Patent_Documents' folder instead? [Y/n]: "
+                ).strip().lower()
+                if recreate_prompt in ("", "y", "yes"):
+                    folder_id = ""
 
-        if create_folder_prompt in ("", "y", "yes"):
+    if not folder_id:
+        if args.non_interactive:
             folder_metadata = {
                 "name": "Faculty_Patent_Documents",
                 "mimeType": "application/vnd.google-apps.folder",
@@ -412,11 +562,65 @@ def main() -> None:
             folder_id = folder.get("id")
             print(f"Created private folder '{folder['name']}' (ID: {folder_id})")
         else:
-            folder_id = sanitize_credential(input("Enter existing Google Drive Folder ID: "))
+            create_folder_prompt = input(
+                "\nDo you want to automatically create a private 'Faculty_Patent_Documents' folder? [Y/n]: "
+            ).strip().lower()
 
-    print("\n" + "=" * 72)
-    print("  CONFIGURATION COMPLETE! Copy the following into your .env or Render Dashboard:")
+            if create_folder_prompt in ("", "y", "yes"):
+                folder_metadata = {
+                    "name": "Faculty_Patent_Documents",
+                    "mimeType": "application/vnd.google-apps.folder",
+                }
+                folder = drive.files().create(body=folder_metadata, fields="id, name").execute()
+                folder_id = folder.get("id")
+                print(f"Created private folder '{folder['name']}' (ID: {folder_id})")
+            else:
+                folder_id = sanitize_credential(input("Enter existing Google Drive Folder ID: "))
+
+    # Verify final folder access
+    if folder_id:
+        folder_ok, folder_msg = verify_folder_access(drive, folder_id)
+        if not folder_ok:
+            print(f"\nWARNING: Folder accessibility check failed:\n  {folder_msg}")
+
+    # Prepare configuration updates
+    updates = {
+        "STORAGE_BACKEND": "gdrive",
+        "GOOGLE_DRIVE_FOLDER_ID": folder_id,
+        "GOOGLE_DRIVE_CLIENT_ID": client_id,
+        "GOOGLE_DRIVE_CLIENT_SECRET": client_secret,
+        "GOOGLE_DRIVE_REFRESH_TOKEN": refresh_token,
+    }
+
+    # Automatically save or prompt to save to local environment files
+    should_save = args.save_env
+    if not should_save and not args.non_interactive:
+        try:
+            save_prompt = input(
+                "\nSave these credentials to local .env and backend/.env automatically? [Y/n]: "
+            ).strip().lower()
+            should_save = save_prompt in ("", "y", "yes")
+        except (EOFError, KeyboardInterrupt):
+            should_save = True
+
+    if should_save:
+        updated_files = persist_credentials(updates)
+        if updated_files:
+            print(f"\nUpdated {len(updated_files)} local environment file(s):")
+            for uf in updated_files:
+                print(f"  ✓ {uf} (backup: {uf.name}.bak)")
+        else:
+            print("\nNotice: No local .env files found to update.")
+
+    # Run immediate status verification
+    print("\nRunning diagnostic verification against Google OAuth endpoint and Drive API...")
+    status_ok, status_msg = check_google_drive_status(client_id, client_secret, refresh_token, folder_id)
+    print(f"{status_msg}\n")
+
     print("=" * 72)
+    print("  CONFIGURATION COMPLETE! Next step: Update your Render Dashboard")
+    print("=" * 72)
+    print("Copy the following variables into your Render Dashboard under 'Environment':\n")
     print(f"STORAGE_BACKEND=gdrive")
     print(f"GOOGLE_DRIVE_FOLDER_ID={folder_id}")
     print(f"GOOGLE_DRIVE_CLIENT_ID={client_id}")

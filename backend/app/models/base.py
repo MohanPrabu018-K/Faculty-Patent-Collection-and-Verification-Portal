@@ -9,6 +9,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -668,6 +669,33 @@ class SecurityEvent(Base):
     created_at = Column(DateTime, default=lambda: utcnow(), nullable=False)
 
     # Relationships
+    user = relationship("User", foreign_keys=[user_id])
+
+
+class PasswordResetOtp(Base):
+    """Hashed 6-digit OTP state for one-time password reset verification."""
+
+    __tablename__ = "password_reset_otp"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String, ForeignKey("user.id", ondelete="CASCADE"), nullable=False, index=True)
+    email = Column(String, nullable=False, index=True)
+    otp_hash = Column(String, nullable=False)
+    reset_token_hash = Column(String, nullable=True)
+    attempts = Column(Integer, default=0, nullable=False)
+    max_attempts = Column(Integer, default=5, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    cooldown_until = Column(DateTime, nullable=False)
+    verified_at = Column(DateTime, nullable=True)
+    used_at = Column(DateTime, nullable=True)
+    invalidated_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=lambda: utcnow(), nullable=False)
+
+    __table_args__ = (
+        Index("ix_password_reset_otp_email_created", "email", "created_at"),
+        Index("ix_password_reset_otp_user_created", "user_id", "created_at"),
+    )
+
     user = relationship("User", foreign_keys=[user_id])
 
 

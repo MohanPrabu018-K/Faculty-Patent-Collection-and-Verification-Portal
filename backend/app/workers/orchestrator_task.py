@@ -12,7 +12,7 @@ from app.ai_orchestrator import AIOrchestrator
 from app.core.ai_contracts import OrchestratorInput
 from app.core.database import get_session
 from app.core.logging import log_audit
-from app.models.base import ConflictCase, DuplicateCase, FacultyProfileSnapshot, IpContributor, IpFile, IpRecord, MasterIpContributor, MasterIpRecord, ProcessingJob, User, VerificationAttempt
+from app.models.base import ConflictCase, Department, DuplicateCase, FacultyProfileSnapshot, IpContributor, IpFile, IpRecord, MasterIpContributor, MasterIpRecord, ProcessingJob, User, VerificationAttempt
 from sqlalchemy import or_, select
 
 logger = structlog.get_logger()
@@ -26,6 +26,21 @@ def run_document_pipeline(file_path: str, ip_record_id: str) -> dict[str, Any]:
     uploaded document.
     """
     try:
+        chk_session = None
+        try:
+            chk_session = get_session()
+            existing_state = chk_session.execute(
+                select(IpRecord.workflow_state).where(IpRecord.id == ip_record_id)
+            ).scalar_one_or_none()
+            if (existing_state or "") == "GRANTED":
+                logger.info("pipeline_skipped_granted", ip_record_id=ip_record_id)
+                return {"status": "SKIPPED", "reason": "RECORD_TERMINAL"}
+        except Exception:
+            pass
+        finally:
+            if chk_session is not None:
+                chk_session.close()
+
         file_path_obj = Path(file_path)
         logger.info("pipeline_started", ip_record_id=ip_record_id, file_path=str(file_path_obj), exists=file_path_obj.exists())
         if not file_path_obj.exists():
@@ -61,6 +76,9 @@ def _persist_orchestrator_result(ip_record_id: str, result: Any) -> None:
     try:
         ip_record = session.execute(select(IpRecord).where(IpRecord.id == ip_record_id)).scalar_one_or_none()
         if not ip_record:
+            return
+        if (ip_record.workflow_state or "") == "GRANTED":
+            logger.info("persist_orchestrator_skipped_granted", ip_record_id=ip_record_id)
             return
         # Entry state BEFORE agent updates: fresh uploads start UPLOADED, and
         # the new faculty/HOD states are reachable from there. Deriving from
@@ -259,6 +277,8 @@ def _json_safe(value: Any) -> Any:
 
 
 def _update_ip_record_from_agents(ip_record: IpRecord, result: Any) -> None:
+    if (getattr(ip_record, "workflow_state", None) or "") == "GRANTED":
+        return
     session = get_session()
     try:
         for agent_output in result.agent_outputs:
@@ -272,6 +292,9 @@ def _update_ip_record_from_agents(ip_record: IpRecord, result: Any) -> None:
                 qr_data = extracted_data["qr_data"]
                 ip_record.qr_data = qr_data[0] if isinstance(qr_data, list) and qr_data else qr_data
             elif agent_name == "OCRExtractionAgent":
+                # Terminal granted records are immutable and must not be mutated on reprocessing.
+                if getattr(ip_record, "workflow_state", None) == "GRANTED":
+                    continue
                 ocr_ip_type = _collapse_value(extracted_data.get("ip_type"))
                 if ocr_ip_type and (ip_record.ip_type == "UNKNOWN_OTHER" or not ip_record.ip_type):
                     ip_record.ip_type = ocr_ip_type
@@ -567,7 +590,7 @@ def _extract_contributor_names(result: Any) -> list[dict[str, Any]]:
         if isinstance(inventors, list):
             names.extend(str(n).strip() for n in inventors if str(n).strip())
         elif inventors:
-            names.extend(str(inventors).split(","))
+            names.extend(part.strip() for part in str(inventors).split(",") if part.strip())
         if not names and contributor_name:
             names.append(str(contributor_name).strip())
 
@@ -674,6 +697,19 @@ def _is_human_reviewed(contributor: IpContributor, session: Any) -> bool:
     return False
 
 
+def _canonical_user_departments(session: Any, user_ids: set[str]) -> dict[str, str | None]:
+    """Resolve canonical DB Department.name keyed by User.id (internal faculty source of truth)."""
+    clean_ids = {uid for uid in user_ids if uid}
+    if not clean_ids:
+        return {}
+    rows = session.execute(
+        select(User.id, Department.name)
+        .outerjoin(Department, Department.id == User.department_id)
+        .where(User.id.in_(clean_ids))
+    ).all()
+    return {uid: dept_name for uid, dept_name in rows}
+
+
 def _create_contributors(ip_record: IpRecord, result: Any) -> None:
     """Persist extracted contributors with INTERNAL/PROBABLE/EXTERNAL classification.
 
@@ -749,6 +785,55 @@ def _create_contributors(ip_record: IpRecord, result: Any) -> None:
 
         matched_reviewed_ids = set()
 
+        # Pre-resolve canonical DB departments for all internal users (reviewed or matched).
+        # Internal faculty departments ALWAYS come from User.department_id -> Department.name,
+        # never overwritten by OCR guesses; external contributors never get internal departments.
+        all_internal_uids: set[str] = {
+            r.user_id for r in human_reviewed if r.user_id and not r.is_external
+        }
+        resolved_new: dict[int, tuple[str | None, float, str, str, bool]] = {}
+        for idx, contributor in enumerate(contributors):
+            name = contributor.get("name") or "UNKNOWN"
+            matched_candidates = match_map[idx]
+            is_unambiguous = (
+                len(matched_candidates) == 1
+                and len(reverse_map[matched_candidates[0].id]) == 1
+            )
+            is_ambiguous = (
+                len(matched_candidates) > 1
+                or (len(matched_candidates) == 1 and len(reverse_map[matched_candidates[0].id]) > 1)
+            )
+            if not is_unambiguous and not is_ambiguous:
+                (
+                    matched_user_id,
+                    match_confidence,
+                    match_status,
+                    contributor_type,
+                    is_external,
+                ) = _resolve_contributor_match(name, resolved_entities)
+                if matched_user_id is None and best_match_id and len(contributors) == 1:
+                    best = next((e for e in resolved_entities if (e.get("id") or e.get("faculty_id")) == best_match_id), None)
+                    if best:
+                        uid = best.get("id") or best.get("faculty_id")
+                        conf = float(best.get("confidence") or 0.0)
+                        if conf >= 0.85:
+                            matched_user_id = uid
+                            match_confidence = conf
+                            contributor_type = "INTERNAL_FACULTY"
+                            match_status = "CONFIRMED_INTERNAL"
+                            is_external = False
+                        elif conf >= _IDENTITY_INTERNAL_THRESHOLD:
+                            matched_user_id = uid
+                            match_confidence = conf
+                            contributor_type = "UNKNOWN"
+                            match_status = "PROBABLE_INTERNAL"
+                            is_external = False
+                resolved_new[idx] = (matched_user_id, match_confidence, match_status, contributor_type, is_external)
+                if matched_user_id and not is_external:
+                    all_internal_uids.add(matched_user_id)
+
+        canonical_depts = _canonical_user_departments(session, all_internal_uids)
+
         for idx, contributor in enumerate(contributors):
             name = contributor.get("name") or "UNKNOWN"
             matched_candidates = match_map[idx]
@@ -769,9 +854,12 @@ def _create_contributors(ip_record: IpRecord, result: Any) -> None:
                 r = matched_candidates[0]
                 matched_reviewed_ids.add(r.id)
 
-                # Refresh OCR-derived fields while preserving human review decisions & reviewer history
+                # Refresh positional OCR-derived fields while preserving human review & canonical DB department
                 r.designation = contributor.get("designation")
-                r.department = contributor.get("department")
+                if r.is_external:
+                    r.department = None
+                elif r.user_id:
+                    r.department = canonical_depts.get(r.user_id)
                 r.institution = contributor.get("institution")
                 r.author_position = idx + 1
                 r.contributor_order = idx
@@ -779,7 +867,7 @@ def _create_contributors(ip_record: IpRecord, result: Any) -> None:
                 # Note: r.id, r.user_id, r.contributor_type, r.match_status, r.is_external are preserved!
 
             elif is_ambiguous:
-                # Contributor mapping is ambiguous -> retain for manual review
+                # Contributor mapping is ambiguous -> retain for manual review without fabricating dept
                 session.add(
                     IpContributor(
                         id=str(uuid.uuid4()),
@@ -787,7 +875,7 @@ def _create_contributors(ip_record: IpRecord, result: Any) -> None:
                         user_id=None,
                         name=name,
                         designation=contributor.get("designation"),
-                        department=contributor.get("department"),
+                        department=None,
                         institution=contributor.get("institution"),
                         contributor_type="UNKNOWN",
                         author_position=idx + 1,
@@ -800,34 +888,18 @@ def _create_contributors(ip_record: IpRecord, result: Any) -> None:
                 )
 
             else:
-                # Normal resolution for unreviewed contributor
                 (
                     matched_user_id,
                     match_confidence,
                     match_status,
                     contributor_type,
                     is_external,
-                ) = _resolve_contributor_match(name, resolved_entities)
-
-                # If no per-name match but a single unambiguous best match exists and
-                # there is only one contributor, associate it with that faculty.
-                if matched_user_id is None and best_match_id and len(contributors) == 1:
-                    best = next((e for e in resolved_entities if (e.get("id") or e.get("faculty_id")) == best_match_id), None)
-                    if best:
-                        uid = best.get("id") or best.get("faculty_id")
-                        conf = float(best.get("confidence") or 0.0)
-                        if conf >= 0.85:
-                            matched_user_id = uid
-                            match_confidence = conf
-                            contributor_type = "INTERNAL_FACULTY"
-                            match_status = "CONFIRMED_INTERNAL"
-                            is_external = False
-                        elif conf >= _IDENTITY_INTERNAL_THRESHOLD:
-                            matched_user_id = uid
-                            match_confidence = conf
-                            contributor_type = "UNKNOWN"
-                            match_status = "PROBABLE_INTERNAL"
-                            is_external = False
+                ) = resolved_new[idx]
+                resolved_dept = (
+                    canonical_depts.get(matched_user_id)
+                    if (matched_user_id and not is_external)
+                    else None
+                )
 
                 session.add(
                     IpContributor(
@@ -836,7 +908,7 @@ def _create_contributors(ip_record: IpRecord, result: Any) -> None:
                         user_id=matched_user_id,
                         name=name,
                         designation=contributor.get("designation"),
-                        department=contributor.get("department"),
+                        department=resolved_dept,
                         institution=contributor.get("institution"),
                         contributor_type=contributor_type,
                         author_position=idx + 1,
@@ -1154,6 +1226,14 @@ def requeue_stuck_pipelines(stuck_after_seconds: int = 300, max_records: int = 2
 
         for job in rows:
             record_id = job.ip_record_id
+            rec_state = session.execute(
+                select(IpRecord.workflow_state).where(IpRecord.id == record_id)
+            ).scalar_one_or_none()
+            if (rec_state or "") == "GRANTED":
+                job.status = "SUCCESS"
+                job.completed_at = datetime.now(timezone.utc)
+                session.commit()
+                continue
             file_row = (
                 session.execute(
                     select(IpFile)

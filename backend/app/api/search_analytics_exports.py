@@ -36,7 +36,15 @@ async def search_ip_records_endpoint(current_user: dict = Depends(get_current_us
 @router.get("/suggestions", status_code=status.HTTP_200_OK)
 async def get_search_suggestions(q: str = Query(..., min_length=2), limit: int = Query(10, ge=1, le=50), current_user: dict = Depends(get_current_user)):
     service = get_search_service()
-    return {"suggestions": await service.get_suggestions(q, limit)}
+    return {
+        "suggestions": await service.get_suggestions(
+            q,
+            limit,
+            user_role=current_user.get("role", "faculty"),
+            user_id=current_user.get("id"),
+            department_id=current_user.get("department_id"),
+        )
+    }
 
 
 analytics_router = APIRouter(prefix="/api/v1/analytics", tags=["analytics"])
@@ -94,20 +102,16 @@ def _job_owned(job: dict, current_user: dict) -> bool:
     return current_user.get("role") == "super_admin" or job.get("created_by") == current_user.get("id")
 
 
-# Wire format name -> download file extension. The stored format value stays
-# canonical ("excel"); only the presented filename uses the real extension.
+# Wire format name -> download file extension. Standardized institutional
+# exports support ONLY Excel (.xlsx) and PDF (.pdf).
 _EXPORT_FILENAME_EXT = {
-    "csv": "csv",
     "excel": "xlsx",
-    "json": "json",
     "pdf": "pdf",
-    "docx": "docx",
-    "txt": "txt",
 }
 
 
 @exports_router.post("/", status_code=status.HTTP_202_ACCEPTED)
-async def create_export(request: Request, current_user: dict = Depends(get_current_user), format: str = Query("csv", pattern="^(csv|excel|json|pdf|docx|txt)$")):
+async def create_export(request: Request, current_user: dict = Depends(get_current_user), format: str = Query("pdf", pattern="^(pdf|excel)$")):
     try:
         body = await request.json()
     except Exception:
@@ -119,7 +123,13 @@ async def create_export(request: Request, current_user: dict = Depends(get_curre
     export_format = ExportFormat(format)
     user_id = current_user.get("id")
     scoped = _scoped_export_filters(current_user, filters)
-    job = await create_export_job(export_format, scoped, user_id)
+    job = await create_export_job(
+        export_format,
+        scoped,
+        user_id,
+        user_role=current_user.get("role", "faculty"),
+        user_department_id=current_user.get("department_id"),
+    )
     return {"job_id": job.id, "format": job.format.value, "status": job.status, "created_at": job.created_at.isoformat()}
 
 
@@ -145,6 +155,6 @@ async def download_export(job_id: str, current_user: dict = Depends(get_current_
     file_data = await service.get_file(job_id)
     if not file_data:
         return JSONResponse(status_code=404, content={"error": "FILE_NOT_FOUND", "message": "Export file not found"})
-    filename = f"export_{job_id}.{_EXPORT_FILENAME_EXT.get(job.get('format', 'csv'), job.get('format', 'csv'))}"
-    media_types = {"csv": "text/csv", "excel": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "json": "application/json", "pdf": "application/pdf", "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "txt": "text/plain"}
-    return StreamingResponse(io.BytesIO(file_data), media_type=media_types.get(job.get('format', 'csv'), "application/octet-stream"), headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+    filename = f"export_{job_id}.{_EXPORT_FILENAME_EXT.get(job.get('format', 'pdf'), 'pdf')}"
+    media_types = {"excel": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "pdf": "application/pdf"}
+    return StreamingResponse(io.BytesIO(file_data), media_type=media_types.get(job.get('format', 'pdf'), "application/octet-stream"), headers={"Content-Disposition": f'attachment; filename="{filename}"'})

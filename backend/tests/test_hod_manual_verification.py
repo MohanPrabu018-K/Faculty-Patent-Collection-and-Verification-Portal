@@ -252,17 +252,20 @@ def test_workflow_state_filter_returns_200(client):
     assert "records" in r.json()
 
 
-def test_txt_export_renders_and_creates_job(client):
-    from app.services.export_renderers import render_txt
-    data = render_txt([])
+def test_pdf_export_renders_and_creates_job(client):
+    from app.services.export_renderers import render_pdf
+    data = render_pdf([])
     assert isinstance(data, bytes) and len(data) > 0
-    assert b"IP Records Export" in data
-    r = client.post("/api/v1/exports/?format=txt", json={}, headers=_h(client, ADMIN_H))
+    assert data.startswith(b"%PDF")
+    # Legacy txt format is no longer permitted
+    bad = client.post("/api/v1/exports/?format=txt", json={}, headers=_h(client, ADMIN_H))
+    assert bad.status_code == 422
+    r = client.post("/api/v1/exports/?format=pdf", json={}, headers=_h(client, ADMIN_H))
     assert r.status_code in (200, 202), r.text
     job_id = r.json()["job_id"]
     d = client.get(f"/api/v1/exports/{job_id}/download", headers=ADMIN_H)
     assert d.status_code == 200, d.text
-    assert b"IP Records Export" in d.content
+    assert d.content.startswith(b"%PDF")
 
 
 def test_pending_associations_report_shape(client):

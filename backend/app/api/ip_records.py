@@ -164,12 +164,21 @@ async def download_ip_record_file(
         pass
     elif user_role == "hod_admin":
         hod_dept = current_user.get("department_id")
-        if hod_dept and record.department_id and str(hod_dept) == str(record.department_id):
-            pass
-        else:
+        if not hod_dept:
             raise PortalError(message="Not authorized", error_code="AUTHORIZATION_ERROR", status_code=403)
-    elif record.uploader_id == user_id:
-        pass
+        from app.api.hod import _hod_visible_record_ids
+
+        visible_ids = await _hod_visible_record_ids(db, str(user_id or ""), str(hod_dept))
+        if not visible_ids or record.id not in visible_ids:
+            raise PortalError(message="Not authorized", error_code="AUTHORIZATION_ERROR", status_code=403)
+    elif user_id:
+        from app.api.faculty import _faculty_record_scope
+
+        allowed = (
+            await db.execute(select(IpRecord.id).where(IpRecord.id == record_id, _faculty_record_scope(str(user_id))))
+        ).scalar_one_or_none()
+        if not allowed:
+            raise PortalError(message="Not authorized", error_code="AUTHORIZATION_ERROR", status_code=403)
     else:
         raise PortalError(message="Not authorized", error_code="AUTHORIZATION_ERROR", status_code=403)
 
@@ -224,6 +233,13 @@ async def update_ip_record(
     if user_role != "super_admin" and record.uploader_id != user_id:
         raise PortalError(message="Not authorized", error_code="AUTHORIZATION_ERROR", status_code=403)
 
+    if (record.workflow_state or "") == "GRANTED":
+        raise PortalError(
+            message="Granted records are final and cannot be edited",
+            error_code="RECORD_TERMINAL",
+            status_code=409,
+        )
+
     body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
 
     updatable = (
@@ -245,7 +261,24 @@ async def update_ip_record(
     changed = []
     for field in updatable:
         if field in body and body[field] is not None:
-            setattr(record, field, body[field])
+            val = body[field]
+            if field in ("filing_date", "grant_date", "published_date") and isinstance(val, str):
+                from datetime import datetime as _dt
+                from app.services.extraction import normalize_date
+
+                stripped = val.strip()
+                if not stripped:
+                    val = None
+                else:
+                    parsed_d = normalize_date(stripped)
+                    if parsed_d is None:
+                        raise PortalError(
+                            message=f"Invalid date format for {field}: {stripped}",
+                            error_code="VALIDATION_ERROR",
+                            status_code=422,
+                        )
+                    val = _dt.combine(parsed_d, _dt.min.time()) if field == "filing_date" else parsed_d
+            setattr(record, field, val)
             changed.append(field)
 
     await db.commit()

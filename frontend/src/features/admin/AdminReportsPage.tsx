@@ -17,7 +17,7 @@ export function AdminReportsPage() {
   const queryClient = useQueryClient();
   const [facPage, setFacPage] = useState(1);
   const [deptPage, setDeptPage] = useState(1);
-  const [exportFormat, setExportFormat] = useState<'csv' | 'excel' | 'pdf' | 'docx' | 'txt'>('csv');
+  const [exportFormat, setExportFormat] = useState<'pdf' | 'excel'>('pdf');
   const [exporting, setExporting] = useState(false);
 
   const overview = useQuery({ queryKey: ['analytics-overview'], queryFn: api.analyticsOverview });
@@ -31,13 +31,13 @@ export function AdminReportsPage() {
     placeholderData: keepPreviousData,
   });
 
-  const runExport = async (fmtOverride?: string) => {
+  const runExport = async (fmtOverride?: 'pdf' | 'excel') => {
     const fmt = fmtOverride || exportFormat;
     setExporting(true);
     try {
-      const job = await api.createExport(fmt as never);
-      const extMap: Record<string, string> = { csv: 'csv', excel: 'xlsx', pdf: 'pdf', docx: 'docx', txt: 'txt' };
-      await downloadFile(api.exportDownloadUrl(job.job_id), `analytics-report-${job.job_id}.${extMap[fmt] ?? fmt}`);
+      const job = await api.createExport(fmt);
+      const extMap: Record<string, string> = { excel: 'xlsx', pdf: 'pdf' };
+      await downloadFile(api.exportDownloadUrl(job.job_id), `analytics-report-${job.job_id}.${extMap[fmt] ?? 'pdf'}`);
       notify('success', `${fmt.toUpperCase()} export downloaded`);
     } catch (e) {
       notify('error', e instanceof Error ? e.message : 'Export failed');
@@ -72,12 +72,9 @@ export function AdminReportsPage() {
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 12 }}>
           <label className="label-xs">Export analytics</label>
-          <select className="input-sm" value={exportFormat} onChange={(e) => setExportFormat(e.target.value as typeof exportFormat)}>
-            <option value="csv">CSV</option>
-            <option value="excel">Excel</option>
+          <select className="input-sm" value={exportFormat} onChange={(e) => setExportFormat(e.target.value as 'pdf' | 'excel')}>
             <option value="pdf">PDF</option>
-            <option value="docx">DOCX</option>
-            <option value="txt">TXT</option>
+            <option value="excel">Excel (.xlsx)</option>
           </select>
           <button className="btn btn-primary btn-sm" onClick={() => void runExport()} disabled={exporting}>{exporting ? 'Exporting…' : 'Export report'}</button>
         </div>

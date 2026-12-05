@@ -65,6 +65,7 @@ def _faculty_record_scope(user_id: str):
         select(IpContributor.ip_record_id)
         .where(
             IpContributor.user_id == user_id,
+            IpContributor.is_external.is_(False),
             IpContributor.match_status.in_(("CONFIRMED", "CONFIRMED_INTERNAL", "ACCEPTED", "APPROVED")),
         )
     )
@@ -746,22 +747,24 @@ async def get_record_status(
     _contributor_faculty: dict[str, str | None] = {}
     _contributor_name: dict[str, str | None] = {}
     _contributor_active: dict[str, bool] = {}
+    _contributor_dept: dict[str, str | None] = {}
     _contributor_user_ids = {
         c.user_id for c in contributors if c.user_id
     }
     if _contributor_user_ids:
-        for _u in (
+        for _u, _dname in (
             await db.execute(
-                select(User).where(
-                    User.id.in_(_contributor_user_ids)
-                )
+                select(User, Department.name)
+                .outerjoin(Department, Department.id == User.department_id)
+                .where(User.id.in_(_contributor_user_ids))
             )
-        ).scalars().all():
+        ).all():
             _contributor_faculty[_u.id] = _u.faculty_id
             _contributor_name[_u.id] = _u.full_name
             # Bug 8: the UI must hide "Send Association Request" for
             # deactivated faculty (backend still enforces on create).
             _contributor_active[_u.id] = bool(_u.is_active)
+            _contributor_dept[_u.id] = _dname
 
     # Field provenance
     provenance_result = await db.execute(
@@ -960,7 +963,11 @@ async def get_record_status(
                 "id": c.id,
                 "name": c.name,
                 "designation": c.designation,
-                "department": c.department,
+                "department": (
+                    None
+                    if c.is_external
+                    else (_contributor_dept.get(c.user_id) if c.user_id else None)
+                ),
                 "contributor_type": (
                     c.contributor_type
                 ),
@@ -1086,6 +1093,13 @@ async def submit_record_review(
             status_code=403,
         )
 
+    if (record.workflow_state or "") == "GRANTED":
+        raise PortalError(
+            message="Granted records are final and cannot be edited",
+            error_code="RECORD_TERMINAL",
+            status_code=409,
+        )
+
     corrections = (
         body.get("corrections")
         or body.get("fields")
@@ -1119,11 +1133,16 @@ async def submit_record_review(
                 from app.services.extraction import normalize_date
 
                 parsed = normalize_date(value)
-                record.filing_date = parsed
+                dt_filing = (
+                    datetime.combine(parsed, datetime.min.time())
+                    if parsed
+                    else None
+                )
+                record.filing_date = dt_filing
                 if record.master_ip_id:
                     master_rec = (await db.execute(select(MasterIpRecord).where(MasterIpRecord.id == record.master_ip_id))).scalar_one_or_none()
                     if master_rec:
-                        master_rec.filing_date = parsed
+                        master_rec.filing_date = dt_filing
             except Exception:
                 pass
 
@@ -1316,14 +1335,13 @@ async def review_contributor_identity(
     if not record:
         raise NotFoundError("IP record", record_id)
 
-    # Authorization check
+    # Authorization check (Rule D: HODs are strictly read-only)
     is_uploader = bool(actor_id and record.uploader_id == actor_id)
     is_admin = (actor_role == "super_admin")
-    is_hod = bool(actor_role == "hod_admin" and actor_dept and actor_dept == record.department_id)
 
-    if not (is_uploader or is_admin or is_hod):
+    if not (is_uploader or is_admin):
         raise AuthorizationError(
-            "Only the record uploader, department HOD, or Super Admin may review contributor identity"
+            "Only the record uploader or Super Admin may review contributor identity"
         )
 
     # FIX 3: Lock review after verification
@@ -1445,12 +1463,21 @@ async def review_contributor_identity(
                     status_code=422,
                 )
 
-        # Update contributor (FIX 1: mark source as HUMAN_REVIEW)
+        target_dept_name = None
+        if target_user.department_id:
+            target_dept_name = (
+                await db.execute(
+                    select(Department.name).where(Department.id == target_user.department_id)
+                )
+            ).scalar_one_or_none()
+
+        # Update contributor (FIX 1: mark source as HUMAN_REVIEW & canonical DB department)
         contributor.user_id = target_user.id
         contributor.contributor_type = "INTERNAL_FACULTY"
         contributor.match_status = "CONFIRMED_INTERNAL"
         contributor.is_external = False
         contributor.source = "HUMAN_REVIEW"
+        contributor.department = target_dept_name
 
         if master_contrib:
             master_contrib.matched_faculty_id = target_user.id
@@ -1546,6 +1573,7 @@ async def review_contributor_identity(
         contributor.match_status = "CONFIRMED_EXTERNAL"
         contributor.is_external = True
         contributor.source = "HUMAN_REVIEW"
+        contributor.department = None
 
         if master_contrib:
             master_contrib.matched_faculty_id = None
@@ -1649,6 +1677,13 @@ async def request_verification(
         .where(IpRecord.id == record_id)
     )
 
+    if user_role == "hod_admin":
+        raise PortalError(
+            message="HOD accounts are strictly read-only",
+            error_code="AUTHORIZATION_ERROR",
+            status_code=403,
+        )
+
     if user_role == "faculty":
         query = query.where(
             IpRecord.uploader_id == user_id
@@ -1665,6 +1700,13 @@ async def request_verification(
         )
 
     ip_record = row[0]
+
+    if (ip_record.workflow_state or "") == "GRANTED":
+        raise PortalError(
+            message="Granted records are final and cannot be modified",
+            error_code="RECORD_TERMINAL",
+            status_code=409,
+        )
 
     if (
         not ip_record.patent_number
@@ -1757,6 +1799,13 @@ async def request_association(
         .where(IpRecord.id == record_id)
     )
 
+    if user_role == "hod_admin":
+        raise PortalError(
+            message="HOD accounts are strictly read-only",
+            error_code="AUTHORIZATION_ERROR",
+            status_code=403,
+        )
+
     if user_role == "faculty":
         query = query.where(
             IpRecord.uploader_id == user_id
@@ -1773,6 +1822,13 @@ async def request_association(
         )
 
     ip_record = row[0]
+
+    if (ip_record.workflow_state or "") == "GRANTED":
+        raise PortalError(
+            message="Granted records are final and cannot be modified",
+            error_code="RECORD_TERMINAL",
+            status_code=409,
+        )
 
     # Verify target faculty
     other_faculty = await db.execute(
@@ -1819,27 +1875,17 @@ async def request_association(
             error_code="VALIDATION_ERROR",
             status_code=422,
         )
-
-    # Staged workflow: faculty-stage requests stay blocked while the HOD
-    # association for the record is still pending. Requests addressed to
-    # an HOD are HOD-stage and are never blocked by this rule.
-    if other_user.role != "hod_admin":
-        from app.api.associations import _live_hod_request
-
-        pending_hod = await _live_hod_request(
-            db, record_id, ip_record.master_ip_id
+    if ip_record.uploader_id and other_user.id == ip_record.uploader_id:
+        raise PortalError(
+            message="Self-association is not allowed",
+            error_code="VALIDATION_ERROR",
+            status_code=400,
         )
-        if pending_hod is not None:
-            raise PortalError(
-                message="HOD association acceptance is required before faculty association requests",
-                error_code="HOD_ASSOCIATION_PENDING",
-                status_code=409,
-            )
 
     # Create association request (secondary path mirrors the primary
     # POST /associations/ contract exactly):
     #  - self-association is rejected (400, same message/code as primary),
-    #  - a live request for the same record+pair is rejected (409, same
+    #  - a live request for the same record/master+pair is rejected (409, same
     #    message/code as primary) instead of inserting a duplicate row.
     if other_user.id == user_id:
         raise PortalError(
@@ -1847,29 +1893,23 @@ async def request_association(
             error_code="VALIDATION_ERROR",
             status_code=400,
         )
+    from app.api.associations import _has_live_pair_request, _is_external_contributor_target, _live_reviewer_request
     from app.models.base import AssociationRequest
 
-    duplicate = (
-        await db.execute(
-            select(AssociationRequest).where(
-                AssociationRequest.ip_record_id == record_id,
-                or_(
-                    AssociationRequest.requesting_faculty_id == user_id,
-                    AssociationRequest.requester_id == user_id,
-                ),
-                or_(
-                    AssociationRequest.target_faculty_id == other_user.id,
-                    AssociationRequest.recipient_id == other_user.id,
-                ),
-                AssociationRequest.status.in_(
-                    ["PENDING", "CLARIFICATION_REQUESTED", "ADMIN_REVIEW", "ACCEPTED", "APPROVED"]
-                ),
-            )
-        )
-    ).scalar_one_or_none()
-    if duplicate:
+    if await _is_external_contributor_target(db, ip_record, other_user):
         raise PortalError(
-            message=f"Association request already {duplicate.status} for this record and faculty",
+            message="External contributors cannot receive internal faculty association requests",
+            error_code="EXTERNAL_CONTRIBUTOR_FORBIDDEN",
+            status_code=422,
+        )
+
+    if await _has_live_pair_request(db, ip_record, user_id, other_user.id) or (
+        await _live_reviewer_request(db, ip_record, other_user.id) is not None
+    ):
+        existing_req = await _live_reviewer_request(db, ip_record, other_user.id)
+        existing_status = existing_req.status if existing_req is not None else "PENDING"
+        raise PortalError(
+            message=f"Association request already {existing_status} for this record and faculty",
             error_code="VALIDATION_ERROR",
             status_code=409,
         )

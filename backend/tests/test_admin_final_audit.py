@@ -27,20 +27,18 @@ def test_admin_settings_get_requires_auth():
     assert r.status_code in (401, 403)
 
 
-def test_export_docx_renders():
-    from app.services.export_renderers import render_csv, render_docx, render_pdf, render_xlsx
-    for renderer in (render_csv, render_docx, render_pdf, render_xlsx):
+def test_export_pdf_and_excel_render():
+    from app.services.export_renderers import render_pdf, render_xlsx
+    for renderer in (render_pdf, render_xlsx):
         data = renderer([])
         assert isinstance(data, bytes) and len(data) > 0
-    assert render_docx([])[:2] == b"PK"  # zip container
     assert render_xlsx([])[:2] == b"PK"
     assert render_pdf([]).startswith(b"%PDF")
 
 
 def test_export_formats_distinct():
-    from app.services.export_renderers import render_csv, render_docx, render_pdf, render_xlsx
-    assert render_csv([]) != render_pdf([])
-    assert render_docx([]) != render_xlsx([])
+    from app.services.export_renderers import render_pdf, render_xlsx
+    assert render_pdf([]) != render_xlsx([])
 
 
 def test_runtime_settings_bounds():
@@ -55,13 +53,18 @@ def test_runtime_settings_bounds():
         set_max_upload_mb(0)
 
 
-def test_export_service_supports_docx_and_filters():
+def test_export_service_supports_pdf_excel_only_and_filters():
     import asyncio
+    import pytest
 
     from app.services.search_analytics import ExportFormat, get_export_service
-    assert ExportFormat("docx") is not None
+    assert ExportFormat("pdf") is ExportFormat.PDF
+    assert ExportFormat("excel") is ExportFormat.EXCEL
+    for legacy in ("csv", "json", "docx", "txt"):
+        with pytest.raises(ValueError):
+            ExportFormat(legacy)
     svc = get_export_service()
-    job = asyncio.run(svc.create_export(ExportFormat.DOCX, {"ip_type": "PATENT", "search": "zzz-no-match", "processing_status": "COMPLETED"}, "test-user"))
-    assert job.format == ExportFormat.DOCX
+    job = asyncio.run(svc.create_export(ExportFormat.PDF, {"ip_type": "PATENT", "search": "zzz-no-match", "processing_status": "COMPLETED"}, "test-user"))
+    assert job.format == ExportFormat.PDF
     status = asyncio.run(svc.get_job_status(job.id))
     assert status["record_count"] == 0

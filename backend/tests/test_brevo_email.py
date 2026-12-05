@@ -323,160 +323,23 @@ class TestBrevoApiContract:
 
 
 # --------------------------------------------------------------------------
-# PASSWORD RESET THROUGH THE REAL ROUTE (Brevo transport mocked)
+# PASSWORD RESET MUST NOT USE BREVO OR SMTP (Resend-exclusive)
 # --------------------------------------------------------------------------
 
-class TestForgotPasswordViaBrevo:
-    def test_unconfigured_returns_honest_503_for_any_email(self, client, temp_user, monkeypatch):
-        _disable_all_email(monkeypatch)
+class TestForgotPasswordExcludesBrevoAndSmtp:
+    def test_forgot_password_never_uses_brevo_or_smtp(self, client, temp_user, monkeypatch):
+        from app.core.config import resend_settings
+
+        _enable_brevo(monkeypatch)
+        monkeypatch.setattr(resend_settings, "resend_api_key", "")
 
         def _boom(*args, **kwargs):
-            raise AssertionError("no HTTP when unconfigured")
+            raise AssertionError("Brevo must not be contacted by /auth/forgot-password")
 
         monkeypatch.setattr(httpx, "AsyncClient", _boom)
-        for email in (temp_user["email"], f"nobody.{uuid.uuid4().hex[:8]}@gmail.com"):
-            r = client.post("/api/v1/auth/forgot-password", json={"email": email})
-            assert r.status_code == 503, r.text
-            assert r.json()["error"] == "EMAIL_UNAVAILABLE"
-            assert r.json()["message"] == UNAVAILABLE_MESSAGE
-        assert _events_for(temp_user["id"]) == []
-
-    def test_accepted_returns_generic_success_and_mints_token(self, client, temp_user, monkeypatch):
-        _enable_brevo(monkeypatch)
-        monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
         r = client.post("/api/v1/auth/forgot-password", json={"email": temp_user["email"]})
-        assert r.status_code == 200, r.text
-        assert r.json() == {"message": GENERIC_MESSAGE}
-        events = _events_for(temp_user["id"])
-        assert len(events) == 1
-        assert (events[0].details or {}).get("used") is False
-
-        # The payload actually went to the right recipient with a reset URL.
-        inst = _FakeAsyncClient.last_instance
-        sent = inst.calls[0]["json"]
-        assert sent["to"] == [{"email": temp_user["email"]}]
-        assert "/reset?token=" in sent["htmlContent"]
-
-    def test_unknown_email_returns_identical_200(self, client, monkeypatch):
-        _enable_brevo(monkeypatch)
-        monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
-        r = client.post("/api/v1/auth/forgot-password", json={"email": f"nobody.{uuid.uuid4().hex[:8]}@gmail.com"})
-        assert r.status_code == 200, r.text
-        assert r.json() == {"message": GENERIC_MESSAGE}
-
-    def test_provider_failure_keeps_generic_response_with_valid_token(self, client, temp_user, monkeypatch):
-        _enable_brevo(monkeypatch)
-        monkeypatch.setattr(httpx, "AsyncClient",
-                            lambda **kw: _FakeAsyncClient(response=_FakeResponse(500, {}), **kw))
-        r = client.post("/api/v1/auth/forgot-password", json={"email": temp_user["email"]})
-        assert r.status_code == 200, r.text
-        assert r.json() == {"message": GENERIC_MESSAGE}
-        events = _events_for(temp_user["id"])
-        assert len(events) == 1
-        assert (events[0].details or {}).get("used") is False
-
-    def test_no_token_or_key_leaks_in_responses(self, client, temp_user, monkeypatch):
-        _enable_brevo(monkeypatch)
-        monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
-        r = client.post("/api/v1/auth/forgot-password", json={"email": temp_user["email"]})
-        assert r.status_code == 200, r.text
-        assert "xkeysib-test-key" not in r.text
-        assert "/reset?token=" not in r.text
-
-        sent = _FakeAsyncClient.last_instance.calls[0]["json"]
-        assert "xkeysib-test-key" not in str(sent)
-        # The emailed token verifies against the stored hash (linkage proof).
-        import re
-        m = re.search(r"/reset\?token=([A-Za-z0-9_\-]+)", sent["htmlContent"])
-        assert m, "reset link must carry the token"
-        emailed_token = m.group(1)
-        assert len(emailed_token) >= 32
-
-        async def _check():
-            async with get_async_session_context() as db:
-                events = (await db.execute(
-                    select(SecurityEvent).where(SecurityEvent.user_id == temp_user["id"])
-                )).scalars().all()
-                assert len(events) == 1
-                assert verify_password(emailed_token, (events[0].details or {})["token_hash"])
-
-        asyncio.run(_check())
-
-    def test_secret_redaction_in_logs_and_events(self, client, temp_user, monkeypatch, caplog):
-        """Assert that neither Brevo API key nor the generated reset token is leaked in logs."""
-        import logging
-        caplog.set_level(logging.DEBUG)
-        _enable_brevo(monkeypatch)
-        monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
-
-        r = client.post("/api/v1/auth/forgot-password", json={"email": temp_user["email"]})
-        assert r.status_code == 200
-
-        log_text = caplog.text
-        assert "xkeysib-test-key" not in log_text
-
-        sent = _FakeAsyncClient.last_instance.calls[0]["json"]
-        import re
-        token = re.search(r"/reset\?token=([A-Za-z0-9_\-]+)", sent["htmlContent"]).group(1)
-        assert token not in log_text
-
-    def test_full_reset_cycle_after_brevo_request(self, client, temp_user, monkeypatch):
-        """End-to-end at the API level: Brevo-accepted request -> emailed token
-        resets the password -> new password logs in, old one does not."""
-        import re
-
-        _enable_brevo(monkeypatch)
-        monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
-        r = client.post("/api/v1/auth/forgot-password", json={"email": temp_user["email"]})
-        assert r.status_code == 200, r.text
-        sent = _FakeAsyncClient.last_instance.calls[0]["json"]
-        token = re.search(r"/reset\?token=([A-Za-z0-9_\-]+)", sent["htmlContent"]).group(1)
-
-        reset = client.post("/api/v1/auth/reset-password", json={"token": token, "new_password": "brevo-new-9"})
-        assert reset.status_code == 200, reset.text
-        assert token not in reset.text
-        ok = client.post("/api/v1/auth/login", json={"email": temp_user["email"], "password": "brevo-new-9"})
-        assert ok.status_code == 200, ok.text
-        reuse = client.post("/api/v1/auth/reset-password", json={"token": token, "new_password": "another-9"})
-        assert reuse.status_code == 401, reuse.text
-
-    def test_rate_limit_enforced(self, client, monkeypatch):
-        """Abuse throttle still applies on the Brevo path (regression)."""
-        import os
-
-        _enable_brevo(monkeypatch)
-        monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
-        from app.api import deps as _deps
-        from app.core import security_middleware as _sm
-
-        _deps.rate_limit_state.counts.clear()
-        if hasattr(_sm._rate_limiter, "_buckets"):
-            _sm._rate_limiter._buckets.clear()
-        old_e2e, old_env = os.environ.get("E2E_TEST"), os.environ.get("APP_ENV")
-        os.environ.pop("E2E_TEST", None)
-        os.environ["APP_ENV"] = "test-noe2e"
-        try:
-            from app.core.config import rate_limit_settings
-            limit = rate_limit_settings.login_per_ip
-            codes = set()
-            # NOTE: must be an address EmailStr accepts (reserved TLDs such
-            # as .test/.local are 422 before the handler — and its rate
-            # limiter — ever runs).
-            probe = f"rl.probe.{uuid.uuid4().hex[:8]}@example.com"
-            for _ in range(limit + 3):
-                rr = client.post("/api/v1/auth/forgot-password", json={"email": probe})
-                codes.add(rr.status_code)
-            assert 429 in codes, f"expected a 429 within {limit + 3} calls, got {codes}"
-        finally:
-            if old_e2e is not None:
-                os.environ["E2E_TEST"] = old_e2e
-            if old_env is not None:
-                os.environ["APP_ENV"] = old_env
-            else:
-                os.environ.pop("APP_ENV", None)
-            _deps.rate_limit_state.counts.clear()
-            if hasattr(_sm._rate_limiter, "_buckets"):
-                _sm._rate_limiter._buckets.clear()
+        assert r.status_code == 503, r.text
+        assert r.json()["error"] == "EMAIL_UNAVAILABLE"
 
 
 class TestSenderProbe:

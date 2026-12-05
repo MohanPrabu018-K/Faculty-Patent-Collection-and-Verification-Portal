@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, require_department_scope, require_hod_admin
 from app.core.database import get_async_session
-from app.core.exceptions import NotFoundError, PortalError
+from app.core.exceptions import AuthorizationError, NotFoundError, PortalError
 from app.core.logging import log_audit
 from app.services.export_renderers import api_date_only
 from app.models.base import (
@@ -71,61 +71,57 @@ async def _record_display_map(db: AsyncSession, record_ids: list[str]) -> dict[s
 @router.get("/dashboard", status_code=status.HTTP_200_OK)
 async def dashboard(current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_async_session)):
     department_id = _ensure_department(current_user)
-    record_ids_sub = select(IpRecord.id).where(IpRecord.department_id == department_id).subquery()
+    hod_user_id = current_user.get("id") or ""
+    visible_ids = sorted(await _hod_visible_record_ids(db, hod_user_id, department_id) or set())
 
     # Group 1: User counts — single query with filter
     total_faculty = (await db.execute(
         select(func.count()).select_from(User).where(User.role == "faculty", User.department_id == department_id)
     )).scalar_one()
 
-    # Group 2: IpRecord counts — single query with filter() for multiple conditions
-    ip_row = (await db.execute(
-        select(
-            func.count().label("total"),
-            func.count().filter(IpRecord.verification_status == "VERIFIED").label("verified"),
-            func.count().filter(IpRecord.processing_status.in_(["PENDING", "QUEUED", "PROCESSING", "AWAITING_REVIEW"])).label("pending"),
-            func.count().filter(IpRecord.processing_status == "FAILED").label("rejected"),
-        ).where(IpRecord.department_id == department_id)
-    )).one()
-
-    # Group 3: Cross-table counts using IpRecord subquery — each needs its own
-    # table join so we keep them sequential (safe on same session).
-    requires_approval = (await db.execute(
-        select(func.count()).select_from(AssociationRequest).where(
-            AssociationRequest.status.in_(["PENDING", "CLARIFICATION_REQUESTED"]),
-            AssociationRequest.ip_record_id.in_(select(record_ids_sub.c.id)),
-        )
-    )).scalar_one()
-
-    conflicts = (await db.execute(
-        select(func.count()).select_from(ConflictCase).where(
-            ConflictCase.ip_record_id.in_(select(record_ids_sub.c.id))
-        )
-    )).scalar_one()
-
-    duplicates = (await db.execute(
-        select(func.count()).select_from(DuplicateCase).where(or_(
-            DuplicateCase.ip_record_id_1.in_(select(record_ids_sub.c.id)),
-            DuplicateCase.ip_record_id_2.in_(select(record_ids_sub.c.id)),
-        ))
-    )).scalar_one()
-
-    pending_associations = (await db.execute(
-        select(func.count()).select_from(AssociationRequest).where(
-            AssociationRequest.status == "PENDING",
-            AssociationRequest.ip_record_id.in_(select(record_ids_sub.c.id)),
-        )
-    )).scalar_one()
+    if visible_ids:
+        ip_row = (await db.execute(
+            select(
+                func.count().label("total"),
+                func.count().filter(IpRecord.verification_status == "VERIFIED").label("verified"),
+                func.count().filter(IpRecord.processing_status.in_(["PENDING", "QUEUED", "PROCESSING", "AWAITING_REVIEW"])).label("pending"),
+                func.count().filter(IpRecord.processing_status == "FAILED").label("rejected"),
+            ).where(IpRecord.id.in_(visible_ids))
+        )).one()
+        conflicts = (await db.execute(
+            select(func.count()).select_from(ConflictCase).where(
+                ConflictCase.ip_record_id.in_(visible_ids),
+                ConflictCase.status == "OPEN",
+            )
+        )).scalar_one()
+        duplicates = (await db.execute(
+            select(func.count()).select_from(DuplicateCase).where(
+                or_(
+                    DuplicateCase.ip_record_id_1.in_(visible_ids),
+                    DuplicateCase.ip_record_id_2.in_(visible_ids),
+                ),
+                DuplicateCase.status == "OPEN",
+            )
+        )).scalar_one()
+        pending_associations = (await db.execute(
+            select(func.count()).select_from(AssociationRequest).where(
+                AssociationRequest.status == "PENDING",
+                AssociationRequest.ip_record_id.in_(visible_ids),
+            )
+        )).scalar_one()
+        total_docs, verified_cnt, pending_cnt, rejected_cnt = ip_row.total, ip_row.verified, ip_row.pending, ip_row.rejected
+    else:
+        total_docs = verified_cnt = pending_cnt = rejected_cnt = conflicts = duplicates = pending_associations = 0
 
     return {
         "department_id": department_id,
         "kpis": {
             "total_faculty": total_faculty,
-            "total_documents": ip_row.total,
-            "verified": ip_row.verified,
-            "pending": ip_row.pending,
-            "rejected": ip_row.rejected,
-            "requires_approval": requires_approval,
+            "total_documents": total_docs,
+            "verified": verified_cnt,
+            "pending": pending_cnt,
+            "rejected": rejected_cnt,
+            "requires_approval": 0,
             "conflicts": conflicts,
             "duplicates": duplicates,
             "pending_associations": pending_associations,
@@ -222,6 +218,9 @@ async def _hod_visible_record_ids(db: AsyncSession, hod_user_id: str, department
             select(IpRecord).where(
                 IpRecord.workflow_state.in_((
                     "FACULTY_ASSOCIATION_COMPLETE",
+                    "HOD_REVIEW_PENDING",
+                    "HOD_REVIEW_IN_PROGRESS",
+                    "SUPER_ADMIN_GRANT_PENDING",
                     "VERIFIED", "GRANTED", "REJECTED",
                 ))
             )
@@ -392,27 +391,49 @@ async def conflicts(current_user: dict = Depends(get_current_user), db: AsyncSes
 @router.get("/reports", status_code=status.HTTP_200_OK)
 async def reports(current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_async_session)):
     department_id = _ensure_department(current_user)
-    dept = IpRecord.department_id == department_id
-    base = select(func.count()).select_from(IpRecord).where(dept)
+    hod_user_id = current_user.get("id") or ""
+    visible_ids = sorted(await _hod_visible_record_ids(db, hod_user_id, department_id) or set())
+    total_faculty = (await db.execute(select(func.count()).select_from(User).where(User.role == "faculty", User.department_id == department_id))).scalar_one()
+
+    if not visible_ids:
+        return {
+            "department_id": department_id,
+            "summary": {
+                "total_documents": 0,
+                "total_faculty": total_faculty,
+                "verified": 0,
+                "pending": 0,
+                "rejected": 0,
+                "duplicates_open": 0,
+                "conflicts_open": 0,
+            },
+            "by_type": {},
+            "by_verification": {},
+            "by_workflow": {},
+            "by_year": {},
+            "upload_trend": [],
+        }
+
+    scope = IpRecord.id.in_(visible_ids)
+    base = select(func.count()).select_from(IpRecord).where(scope)
     total_docs = (await db.execute(base)).scalar_one()
     verified = (await db.execute(base.where(IpRecord.verification_status == "VERIFIED"))).scalar_one()
     pending = (await db.execute(base.where(IpRecord.processing_status.in_(["PENDING", "QUEUED", "PROCESSING", "AWAITING_REVIEW"])))).scalar_one()
     rejected = (await db.execute(base.where(IpRecord.processing_status == "FAILED"))).scalar_one()
-    total_faculty = (await db.execute(select(func.count()).select_from(User).where(User.role == "faculty", User.department_id == department_id))).scalar_one()
 
-    by_type = {row[0]: row[1] for row in (await db.execute(select(IpRecord.ip_type, func.count()).where(dept).group_by(IpRecord.ip_type))).all()}
-    by_verification = {row[0]: row[1] for row in (await db.execute(select(IpRecord.verification_status, func.count()).where(dept).group_by(IpRecord.verification_status))).all()}
-    by_workflow = {row[0]: row[1] for row in (await db.execute(select(IpRecord.workflow_state, func.count()).where(dept).group_by(IpRecord.workflow_state))).all()}
+    by_type = {row[0]: row[1] for row in (await db.execute(select(IpRecord.ip_type, func.count()).where(scope).group_by(IpRecord.ip_type))).all()}
+    by_verification = {row[0]: row[1] for row in (await db.execute(select(IpRecord.verification_status, func.count()).where(scope).group_by(IpRecord.verification_status))).all()}
+    by_workflow = {row[0]: row[1] for row in (await db.execute(select(IpRecord.workflow_state, func.count()).where(scope).group_by(IpRecord.workflow_state))).all()}
     year_expr = func.extract("year", IpRecord.created_at)
-    by_year = {str(int(row[0])): row[1] for row in (await db.execute(select(year_expr, func.count()).where(dept).group_by(year_expr))).all() if row[0] is not None}
+    by_year = {str(int(row[0])): row[1] for row in (await db.execute(select(year_expr, func.count()).where(scope).group_by(year_expr))).all() if row[0] is not None}
     month_expr = func.date_trunc("month", IpRecord.created_at)
     trend = [
         {"date": str(row[0]), "value": row[1]}
-        for row in (await db.execute(select(month_expr, func.count()).where(dept).group_by(month_expr).order_by(month_expr))).all()
+        for row in (await db.execute(select(month_expr, func.count()).where(scope).group_by(month_expr).order_by(month_expr))).all()
     ]
 
-    duplicates_open = (await db.execute(select(func.count()).select_from(DuplicateCase).where(or_(DuplicateCase.ip_record_id_1.in_(select(IpRecord.id).where(dept)), DuplicateCase.ip_record_id_2.in_(select(IpRecord.id).where(dept))), DuplicateCase.status == "OPEN"))).scalar_one()
-    conflicts_open = (await db.execute(select(func.count()).select_from(ConflictCase).where(ConflictCase.ip_record_id.in_(select(IpRecord.id).where(dept)), ConflictCase.status == "OPEN"))).scalar_one()
+    duplicates_open = (await db.execute(select(func.count()).select_from(DuplicateCase).where(or_(DuplicateCase.ip_record_id_1.in_(visible_ids), DuplicateCase.ip_record_id_2.in_(visible_ids)), DuplicateCase.status == "OPEN"))).scalar_one()
+    conflicts_open = (await db.execute(select(func.count()).select_from(ConflictCase).where(ConflictCase.ip_record_id.in_(visible_ids), ConflictCase.status == "OPEN"))).scalar_one()
 
     return {
         "department_id": department_id,
@@ -535,13 +556,10 @@ async def audit(current_user: dict = Depends(get_current_user), db: AsyncSession
     }
 
 
-@router.post("/reminders", status_code=status.HTTP_200_OK)
-async def reminders(request: Request, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_async_session)):
-    department_id = _ensure_department(current_user)
-    body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
-    kind = body.get("kind", "pending_documents")
-    count = (await db.execute(select(func.count()).select_from(IpRecord).where(IpRecord.department_id == department_id, IpRecord.processing_status.in_(["PENDING", "QUEUED", "PROCESSING", "AWAITING_REVIEW"])))).scalar_one()
-    log_audit(actor=current_user.get("id"), action="HOD_REMINDER_CREATED", target_type="department", target_id=department_id, status="success", extra={"kind": kind, "count": count})
-    return {"department_id": department_id, "kind": kind, "count": count, "status": "sent"}
+@router.post("/reminders", status_code=status.HTTP_403_FORBIDDEN)
+async def reminders(current_user: dict = Depends(get_current_user)):
+    raise AuthorizationError(
+        "HOD accounts are strictly read-only and cannot perform mutations"
+    )
 
 

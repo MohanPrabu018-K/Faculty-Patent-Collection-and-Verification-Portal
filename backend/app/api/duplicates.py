@@ -34,11 +34,16 @@ async def list_duplicate_cases(current_user: dict = Depends(get_current_user), s
         department_id = current_user.get("department_id")
         if not department_id:
             raise AuthorizationError("HOD admin account is missing a department assignment")
-        dept_record_ids = select(IpRecord.id).where(IpRecord.department_id == department_id)
+        from app.api.hod import _hod_visible_record_ids
+
+        visible_ids = await _hod_visible_record_ids(db, str(current_user.get("id") or ""), str(department_id))
+        if not visible_ids:
+            return {"duplicate_cases": [], "count": 0}
+        visible_list = sorted(visible_ids)
         query = query.where(
             or_(
-                DuplicateCase.ip_record_id_1.in_(dept_record_ids),
-                DuplicateCase.ip_record_id_2.in_(dept_record_ids),
+                DuplicateCase.ip_record_id_1.in_(visible_list),
+                DuplicateCase.ip_record_id_2.in_(visible_list),
             )
         )
     else:

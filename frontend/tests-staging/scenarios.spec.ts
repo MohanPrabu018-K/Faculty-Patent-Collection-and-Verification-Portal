@@ -6,7 +6,7 @@
  * (it checks the API's own enforcement, not the UI's).
  *
  * Serial, single worker: the scenarios create and mutate real rows. See
- * docs/STAGING_SETUP.md and frontend/tests-staging/README.md.
+ * docs/DEVELOPMENT_AND_SETUP.md and docs/TESTING_AND_QUALITY.md.
  */
 import { test, expect, request, APIRequestContext } from '@playwright/test';
 import { StagingClient } from './client';

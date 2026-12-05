@@ -356,6 +356,28 @@ class RateLimitSettings(BaseSettingsBase):
         return value
 
 
+class ResendSettings(BaseSettingsBase):
+    """Resend transactional-email configuration exclusively for Password Reset OTP."""
+
+    resend_api_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("RESEND_API_KEY", "RESEND_API"),
+    )
+    resend_sender_email: str = Field(
+        default="onboarding@resend.dev",
+        alias="RESEND_SENDER_EMAIL",
+    )
+    resend_sender_name: str = Field(
+        default="Faculty Patent Portal",
+        alias="RESEND_SENDER_NAME",
+    )
+    resend_timeout_seconds: float = Field(default=15.0, alias="RESEND_TIMEOUT_SECONDS")
+    resend_max_retries: int = Field(default=2, alias="RESEND_MAX_RETRIES")
+    otp_expiry_minutes: int = Field(default=5, alias="PASSWORD_RESET_OTP_EXPIRY_MINUTES")
+    otp_max_attempts: int = Field(default=5, alias="PASSWORD_RESET_OTP_MAX_ATTEMPTS")
+    otp_resend_cooldown_seconds: int = Field(default=60, alias="PASSWORD_RESET_OTP_COOLDOWN_SECONDS")
+
+
 class BrevoSettings(BaseSettingsBase):
     """Brevo transactional-email configuration (password reset, etc.).
 
@@ -444,6 +466,7 @@ ocr_space_settings = OcrSpaceSettings()
 local_ocr_settings = LocalOcrSettings()
 upload_settings = UploadSettings()
 rate_limit_settings = RateLimitSettings()
+resend_settings = ResendSettings()
 brevo_settings = BrevoSettings()
 smtp_settings = SmtpSettings()
 scheduler_settings = SchedulerSettings()
@@ -458,6 +481,7 @@ def get_settings() -> dict[str, Any]:
         "local_ocr": local_ocr_settings,
         "upload": upload_settings,
         "rate_limit": rate_limit_settings,
+        "resend": resend_settings,
         "brevo": brevo_settings,
         "smtp": smtp_settings,
     }
